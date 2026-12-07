@@ -63,11 +63,18 @@ def _count_erome_user(store, client, w, imported_ids):
     return "%d Alben, %d importiert, %d neu" % (len(ids), imported, new)
 
 
-def _count_album(store, w, imported_ids):
-    done = w["key"] in imported_ids
-    store.watch_set(ALBUM_SITE, w["key"], total_count=1, imported_count=1 if done else 0,
-                    new_count=0 if done else 1)
-    return "importiert" if done else "noch nicht importiert"
+def _count_album(store, client, w, imported_ids):
+    if w["key"] in imported_ids:
+        store.watch_set(ALBUM_SITE, w["key"], total_count=1, imported_count=1, new_count=0)
+        return "importiert"
+    album = erome.fetch_album(client, w["key"])  # raises SiteError if removed
+    if album["title"] and (not w["label"] or w["label"] == w["key"]):
+        store.watch_set(ALBUM_SITE, w["key"], label=album["title"])
+    if not album["items"]:
+        store.watch_set(ALBUM_SITE, w["key"], total_count=0, imported_count=0, new_count=0)
+        return "leer oder nicht lesbar (evtl. privat / Login nötig)"
+    store.watch_set(ALBUM_SITE, w["key"], total_count=1, imported_count=0, new_count=1)
+    return "noch nicht importiert (%d Bilder, %d Videos)" % (album["images"], album["videos"])
 
 
 def check(store, config, only=None):
@@ -82,8 +89,8 @@ def check(store, config, only=None):
             elif w["site"] == "erome":
                 result = _count_erome_user(store, client, w, imported_ids)
             else:
-                result = _count_album(store, w, imported_ids)
-        except SiteError as exc:
+                result = _count_album(store, client, w, imported_ids)
+        except Exception as exc:  # one broken entry must not stop the whole run
             result = "Fehler: %s" % exc
             plog.warning("%s/%s: %s" % (w["site"], w["key"], exc))
         store.watch_set(w["site"], w["key"], last_checked=time.time(), last_result=result)
@@ -135,7 +142,7 @@ def download(stash, store, config, only=None):
                 else:
                     queued_ids.append(importer.enqueue_lazy_erome(store, w["key"]))
                     result = "eingereiht"
-        except SiteError as exc:
+        except Exception as exc:  # one broken entry must not stop the whole run
             result = "Fehler: %s" % exc
         store.watch_set(w["site"], w["key"], last_checked=time.time(), last_result=result)
         plog.info("%s %s: %s" % (w["site"], w["label"] or w["key"], result))

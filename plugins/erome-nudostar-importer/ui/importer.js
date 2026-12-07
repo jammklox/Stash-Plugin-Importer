@@ -216,6 +216,11 @@
         a.tags.length ? h("div", { class: "ennu-tags" }, a.tags.map(function (t) { return h("span", { class: "ennu-tag", text: "#" + t }); })) : null);
     }
     body.appendChild(head);
+    if (!items.length) {
+      body.appendChild(h("div", { class: "ennu-alert ennu-alert-warn",
+        text: "Keine ladbaren Dateien gefunden - die Seite ist leer, privat/nur mit Login sichtbar oder hat ihr Layout geändert." }));
+      return;
+    }
     var count = Object.keys(S.selected).length;
     function selectWhere(fn) { S.selected = {}; items.forEach(function (i) { if (fn(i)) S.selected[i.key] = true; }); render(); }
     body.appendChild(h("div", { class: "ennu-row ennu-toolbar" },
@@ -512,7 +517,9 @@
             e.site === "nudostar" && e.last_num ? h("div", { class: "ennu-small", text: "alter Scraper: bis #" + e.last_num }) : null),
           h("td", { class: "ennu-small", text: e.site === "nudostar" ? e.folder : "" }),
           h("td", { text: counted ? e.imported_count + " / " + e.total_count : "-" }),
-          h("td", null, counted ? h("span", { class: "ennu-badge " + (e.new_count ? "ennu-st-missing" : "ennu-ok"), text: String(e.new_count) }) : "?"),
+          h("td", null, (e.last_result || "").indexOf("Fehler") === 0
+            ? h("span", { class: "ennu-badge ennu-q-failed", title: e.last_result, text: "Fehler" })
+            : counted ? h("span", { class: "ennu-badge " + (e.new_count ? "ennu-st-missing" : "ennu-ok"), text: String(e.new_count) }) : "?"),
           h("td", { class: "ennu-small", title: e.last_result || "", text: fmtTime(e.last_checked) }),
           h("td", null,
             h("button", { class: "btn btn-sm btn-link", title: "jetzt zählen (lädt nichts herunter)", onclick: function () {

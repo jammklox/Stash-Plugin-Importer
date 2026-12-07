@@ -275,7 +275,7 @@ def process_queue(stash, store, config, entry_ids=None):
                 entry["payload"] = _expand_lazy(stash, store, config, client, entry["payload"])
                 store.update_queue(entry["id"], "pending", payload=entry["payload"],
                                    message="")
-            except (SiteError, ValueError) as exc:
+            except Exception as exc:  # removed/blocked album or anything unexpected
                 store.update_queue(entry["id"], "failed", message=str(exc))
                 plog.warning("Album %s: %s" % (entry["source_url"], exc))
                 entry["failed"] = True
@@ -299,9 +299,9 @@ def process_queue(stash, store, config, entry_ids=None):
                 result = client.download(item["url"], dest, referer=item.get("referer"))
                 files.append({"key": item["key"], "path": dest, "kind": item["kind"],
                               "page_url": item.get("page_url"), "new": result["downloaded"]})
-            except SiteError as exc:
+            except Exception as exc:  # site error, disk full, permissions ... - keep going
                 errors.append("%s: %s" % (item["filename"], exc))
-                plog.warning(str(exc))
+                plog.warning("%s: %s" % (item["filename"], exc))
             done += 1
             plog.progress(done / total * 0.95)
         payload["files"] = files
