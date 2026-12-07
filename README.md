@@ -1,6 +1,6 @@
 # Erome & NudoStar Importer for Stash
 
-Browse **erome.com** albums and **nudostar.tv** models inside [Stash](https://stashapp.cc/), pick the images/videos you want, review the metadata and import everything into your library – with gallery, performers, studio and tags. A **watchlist** fetches new content automatically, and an importer takes over an old NudoStar scraper database and Firefox bookmarks.
+Browse **erome.com** albums and **nudostar.tv** models inside [Stash](https://stashapp.cc/), pick the images/videos you want, review the metadata and only then download them in full quality – with gallery, performers, studio and tags. A list of models / users / albums (importable from an old NudoStar scraper database and Firefox bookmarks) shows how much of each is already imported. Nothing is downloaded without you selecting it, unless you explicitly run the optional bulk task.
 
 Tested with Stash v0.32.0. Needs only Python 3 (standard library, no `pip install`).
 
@@ -37,19 +37,23 @@ Missing performers, studios and tags are never created silently in the manual fl
 
 ## Workflow
 
-1. **Browse & import** – paste an erome album / user / search URL, a NudoStar model URL or just a model name. Select files (already imported ones are marked), click *Review metadata*, adjust, *Import*.
-2. The import runs as Stash task: **Process import queue** (download) → Stash scan → **Finalize imports** (metadata). Progress: Stash job list and the *Queue* tab.
-3. **Watchlist** – NudoStar models (new images since the last stored number) and erome users (new albums). Run *Update watchlist* from the tab or schedule the plugin task *Update watchlist* in Stash. Each run checks the least recently checked entries first (setting *Watchlist entries per run*, default 500).
+1. **Open** an erome album / user / search URL, a NudoStar model URL or model name – or click an entry in *My list*. You see small preview thumbnails; already imported files are marked.
+2. **Select** single files (or all / only new), click *Review metadata* and set performers, studio, tags, title, date.
+3. **Import** – only now the selected files are downloaded in full quality (original images, highest video resolution). It runs as Stash task: **Process import queue** (only this import) → Stash scan → **Finalize imports** (metadata). Progress: Stash job list and the *Queue* tab.
+4. **My list** – NudoStar models, erome users and bookmarked erome albums with *imported / total* and *new*. *Update counts* (task **Check watchlist**) and ↻ only count – they never download. Each run counts the least recently checked entries first (setting *Watchlist entries per run*, default 500).
+
+Optional: the task **Download new watchlist content** downloads everything not yet imported for the next batch of list entries with automatic metadata and **without review**. Only run or schedule it if you want that.
 
 ## Migration (old scraper / bookmarks)
 
 Tab *Migration & settings* accepts:
 
-- `accounts_v2.db` / `accounts.db` of the classic NudoStar scraper (`accounts(acc, folder, num, newnum)`): every account goes to the watchlist, keeping the folder name.
-  By default (*download everything from #1*) all images are fetched again from the first one; the stored `num` and bookmark numbers are ignored. Turn the option off to continue after the stored `num` instead.
-- Firefox bookmarks: *Bookmarks → Manage bookmarks → Import and Backup → Export bookmarks to HTML* (or *Backup* as JSON), or `places.sqlite` copied while Firefox is closed. NudoStar model links → watchlist, erome user links → watchlist, erome album links → import queue.
+Importing only fills *My list* – nothing is downloaded.
 
-Option *only future content* sets the starting point on the first watchlist run instead of downloading everything.
+- `accounts_v2.db` / `accounts.db` of the classic NudoStar scraper (`accounts(acc, folder, num, newnum)`): every account becomes a list entry, keeping the folder name. Every image not yet imported into Stash counts as new (i.e. from #1); the old `num` is only shown as information.
+- Firefox bookmarks: *Bookmarks → Manage bookmarks → Import and Backup → Export bookmarks to HTML* (or *Backup* as JSON), or `places.sqlite` copied while Firefox is closed. NudoStar model links, erome user links and erome album links become list entries.
+
+Option *erome users: mark existing albums as known* makes only future albums count as new.
 
 Tip: copy existing NudoStar folders to `<image folder>/nudostar/<folder>/` before the first run – existing files are not downloaded again.
 
@@ -62,9 +66,9 @@ Tip: copy existing NudoStar folders to `<image folder>/nudostar/<folder>/` befor
 | Skip erome videos | off | |
 | erome uploader becomes | `studio` | `studio`, `performer`, `none` |
 | Import marker tag | `Erome/NudoStar Import` | `none` disables it |
-| Auto-create unknown tags | off | only for watchlist / bulk imports without review |
+| Auto-create unknown tags | off | only for the optional bulk task (no review) |
 | Delay between requests (ms) | 300 | |
-| Watchlist entries per run | 500 | `-1` = all |
+| Watchlist entries per run | 500 | entries per *Check* / bulk run, `-1` = all |
 | Data folder | `<stash config>/plugin_data/erome-nudostar-importer` | watchlist, queue, history, mappings (SQLite) |
 
 ## Development

@@ -94,7 +94,7 @@
     if (!root) return;
     clear(root);
     var tabs = [["browse", "Durchsuchen & Importieren"], ["queue", "Warteschlange"],
-                ["watch", "Watchlist"], ["migrate", "Migration & Einstellungen"]];
+                ["watch", "Meine Liste"], ["migrate", "Migration & Einstellungen"]];
     root.appendChild(h("div", { class: "ennu-header" },
       h("h2", { text: "Erome & NudoStar Importer" }),
       h("div", { class: "ennu-tabs" }, tabs.map(function (t) {
@@ -173,23 +173,15 @@
       h("button", { class: "btn btn-secondary btn-sm", disabled: !l.has_more || S.busy,
         onclick: function () { openInput(S.input, l.page + 1); } }, "Weiter →"),
       l.type === "user" ? (l.watch
-        ? h("span", { class: "ennu-badge ennu-ok", text: "in Watchlist" })
+        ? h("span", { class: "ennu-badge ennu-ok", text: "in meiner Liste" })
         : h("button", { class: "btn btn-secondary btn-sm", onclick: function () {
             guarded(async function () {
               await op({ mode: "watch_add", site: "erome", key: l.label, onlyNew: false });
               S.preview.listing.watch = { key: l.label };
-              setMessage("ok", "User " + l.label + " zur Watchlist hinzugefügt. Beim nächsten Watchlist-Lauf werden alle noch nicht importierten Alben geladen.");
+              setMessage("ok", "User " + l.label + " in meine Liste aufgenommen.");
             });
-          } }, "User zur Watchlist")) : null,
-      h("button", { class: "btn btn-primary btn-sm", disabled: !notImported.length || S.busy,
-        title: "Alle nicht importierten Alben dieser Seite automatisch importieren (Tags nach Mapping/vorhanden)",
-        onclick: function () {
-          if (!confirm(notImported.length + " Alben automatisch importieren?")) return;
-          guarded(async function () {
-            var r = await op({ mode: "enqueue_albums", ids: notImported.map(function (a) { return a.id; }) });
-            setMessage("ok", r.queued + " Alben eingereiht (Job " + r.job_id + "). Fortschritt im Tab Warteschlange.");
-          });
-        } }, "Alle neuen Alben dieser Seite importieren (" + notImported.length + ")")));
+          } }, "User in meine Liste")) : null,
+      h("span", { class: "ennu-small", text: notImported.length + " von " + l.albums.length + " Alben noch nicht importiert - Album anklicken zum Auswählen" })));
     body.appendChild(h("div", { class: "ennu-grid" }, l.albums.map(function (a) {
       return h("div", { class: "ennu-card" + (a.imported ? " ennu-imported" : ""),
         onclick: function () { openInput(a.url); } },
@@ -213,7 +205,7 @@
         h("h3", null, m.name, " ", h("a", { href: m.page_url, target: "_blank", rel: "noreferrer", text: "↗" })),
         m.aliases.length ? h("div", { text: "Aliase: " + m.aliases.join(", ") }) : null,
         h("div", { text: m.count + " Bilder · " + p.imported + " bereits importiert" +
-          (p.watch ? " · Watchlist: bis #" + p.watch.last_num : "") }));
+          (p.watch ? " · in meiner Liste" : "") }));
     } else {
       var a = p.album;
       head = h("div", { class: "ennu-info" },
@@ -332,7 +324,7 @@
       h("label", { class: "ennu-small" }, h("input", { type: "checkbox", checked: r.organized, onchange: function (ev) { r.organized = ev.target.checked; } }), " als organisiert markieren"),
       p.type === "model" && !p.watch ? h("label", { class: "ennu-small" },
         h("input", { type: "checkbox", checked: r.watch, onchange: function (ev) { r.watch = ev.target.checked; } }),
-        " Model in Watchlist aufnehmen (künftige neue Bilder automatisch)") : null));
+        " Model in meine Liste aufnehmen") : null));
     if (p.type === "album") {
       form.appendChild(h("label", { text: "Beschreibung" }));
       form.appendChild(h("textarea", { class: "form-control", rows: 2, oninput: function (ev) { r.details = ev.target.value; } }, r.details || ""));
@@ -453,58 +445,81 @@
     render();
   }
 
+  var SITE_LABEL = { "nudostar": "NudoStar", "erome": "erome User", "erome-album": "erome Album" };
+
+  function entryUrl(e) {
+    if (e.site === "nudostar") return "https://nudostar.tv/models/" + e.key + "/";
+    if (e.site === "erome-album") return "https://www.erome.com/a/" + e.key;
+    return "https://www.erome.com/" + e.key;
+  }
+
   function renderWatch(body) {
     var site = h("select", { class: "form-control ennu-select" },
-      h("option", { value: "nudostar", text: "NudoStar Model" }), h("option", { value: "erome", text: "erome User" }));
+      h("option", { value: "nudostar", text: "NudoStar Model" }), h("option", { value: "erome", text: "erome User / Album" }));
     var key = h("input", { class: "form-control", placeholder: "Name, Slug oder URL" });
     var folder = h("input", { class: "form-control", placeholder: "Unterordner (optional)" });
-    var onlyNew = h("input", { type: "checkbox" });
     body.appendChild(h("div", { class: "ennu-row ennu-toolbar" }, site, key, folder,
-      h("label", { class: "ennu-small" }, onlyNew, " nur künftige Inhalte"),
       h("button", { class: "btn btn-secondary", onclick: function () {
         if (!key.value.trim()) return;
         guarded(async function () {
-          await op({ mode: "watch_add", site: site.value, key: key.value.trim(), folder: folder.value.trim() || null, onlyNew: onlyNew.checked });
+          await op({ mode: "watch_add", site: site.value, key: key.value.trim(), folder: folder.value.trim() || null });
           key.value = ""; folder.value = ""; await loadWatch();
         });
       } }, "Hinzufügen"),
-      h("button", { class: "btn btn-primary", onclick: function () {
-        guarded(async function () { var r = await op({ mode: "watch_run" }); setMessage("ok", "Watchlist-Prüfung gestartet (Job " + r.job_id + "). Neue Inhalte erscheinen in der Warteschlange."); });
-      } }, "Alle jetzt prüfen")));
+      h("button", { class: "btn btn-secondary", title: "Zählt pro Eintrag Bilder/Alben und wie viele davon schon importiert sind. Lädt nichts herunter.",
+        onclick: function () {
+          guarded(async function () { var r = await op({ mode: "watch_run" }); setMessage("ok", "Zählen läuft als Stash-Task (Job " + r.job_id + "). Danach 'Aktualisieren' klicken."); });
+        } }, "Zahlen aktualisieren"),
+      h("button", { class: "btn btn-secondary", onclick: loadWatch }, "Aktualisieren")));
+
     var all = S.watch || [];
-    if (!all.length) { body.appendChild(h("p", { text: "Watchlist ist leer. Tipp: Tab Migration → alte accounts_v2.db oder Firefox-Lesezeichen hochladen." })); return; }
+    if (!all.length) { body.appendChild(h("p", { text: "Liste ist leer. Tipp: Tab Migration → alte accounts_v2.db oder Firefox-Lesezeichen hochladen." })); return; }
     var filterText = (S.watchFilter || "").toLowerCase();
+    var siteFilter = S.watchSite || "";
     var w = all.filter(function (e) {
-      return !filterText || (e.key + " " + (e.label || "") + " " + (e.folder || "") + " " + e.site).toLowerCase().indexOf(filterText) >= 0;
+      if (siteFilter && e.site !== siteFilter) return false;
+      if (S.watchOnlyNew && !(e.new_count > 0)) return false;
+      return !filterText || (e.key + " " + (e.label || "") + " " + (e.folder || "")).toLowerCase().indexOf(filterText) >= 0;
     });
-    var filter = h("input", { class: "form-control ennu-map-input", placeholder: "Filtern …", value: S.watchFilter || "",
+    if (S.watchSort === "new") w.sort(function (a, b) { return (b.new_count || 0) - (a.new_count || 0); });
+    else if (S.watchSort === "checked") w.sort(function (a, b) { return (b.last_checked || 0) - (a.last_checked || 0); });
+    var filter = h("input", { class: "form-control ennu-map-input", placeholder: "Suchen … (Enter)", value: S.watchFilter || "",
       onkeydown: function (ev) { if (ev.key === "Enter") { S.watchFilter = filter.value; render(); } } });
-    body.appendChild(h("div", { class: "ennu-row" }, filter,
-      h("span", { class: "ennu-small", text: all.length + " Einträge" + (filterText ? ", " + w.length + " passend" : "") +
-        (w.length > 300 ? " (die ersten 300 angezeigt)" : "") +
-        ". Ein Lauf prüft die am längsten ungeprüften Einträge (Einstellung 'Watchlist entries per run'). Automatisch: Stash → Einstellungen → Tasks → Plugin-Tasks → 'Update watchlist', per Zeitplan (Scheduled Task)." })));
+    var siteSel = h("select", { class: "form-control ennu-select", onchange: function () { S.watchSite = siteSel.value; render(); } },
+      h("option", { value: "", text: "alle Seiten" }), Object.keys(SITE_LABEL).map(function (k) { return h("option", { value: k, text: SITE_LABEL[k] }); }));
+    siteSel.value = siteFilter;
+    var sortSel = h("select", { class: "form-control ennu-select", onchange: function () { S.watchSort = sortSel.value; render(); } },
+      h("option", { value: "", text: "Sortierung: Name" }), h("option", { value: "new", text: "Sortierung: meiste neue" }),
+      h("option", { value: "checked", text: "Sortierung: zuletzt gezählt" }));
+    sortSel.value = S.watchSort || "";
+    body.appendChild(h("div", { class: "ennu-row" }, filter, siteSel, sortSel,
+      h("label", { class: "ennu-small" }, h("input", { type: "checkbox", checked: !!S.watchOnlyNew, onchange: function (ev) { S.watchOnlyNew = ev.target.checked; render(); } }), " nur mit neuen"),
+      h("span", { class: "ennu-small", text: all.length + " Einträge" + (w.length !== all.length ? ", " + w.length + " passend" : "") + (w.length > 300 ? " (300 angezeigt)" : "") })));
+    body.appendChild(h("p", { class: "ennu-small", text: "Name anklicken → Vorschau öffnen, Bilder auswählen, Metadaten prüfen, importieren. Hier wird nichts automatisch heruntergeladen. 'Zahlen aktualisieren' zählt nur (pro Lauf die am längsten ungezählten Einträge, Einstellung 'Watchlist entries per run'); ↻ zählt einen einzelnen Eintrag sofort." }));
     w = w.slice(0, 300);
     body.appendChild(h("table", { class: "table table-sm ennu-table" },
-      h("thead", null, h("tr", null, ["Aktiv", "Seite", "Name", "Ordner", "Stand", "Geprüft", "Ergebnis", ""].map(function (t) { return h("th", { text: t }); }))),
+      h("thead", null, h("tr", null, ["Aktiv", "Art", "Name", "Ordner", "Importiert", "Neu", "Gezählt", ""].map(function (t) { return h("th", { text: t }); }))),
       h("tbody", null, w.map(function (e) {
-        var url = e.site === "nudostar" ? "https://nudostar.tv/models/" + e.key + "/" : "https://www.erome.com/" + e.key;
+        var url = entryUrl(e);
+        var counted = e.total_count !== null && e.total_count !== undefined;
         return h("tr", { class: e.enabled ? "" : "ennu-disabled" },
           h("td", null, h("input", { type: "checkbox", checked: !!e.enabled, onchange: function (ev) {
             op({ mode: "watch_set", site: e.site, key: e.key, enabled: ev.target.checked }).then(loadWatch);
           } })),
-          h("td", { text: e.site }),
+          h("td", { class: "ennu-small", text: SITE_LABEL[e.site] || e.site }),
           h("td", null, h("a", { href: "#", onclick: function (ev) { ev.preventDefault(); S.tab = "browse"; openInput(url); }, text: e.label || e.key }),
-            " ", h("a", { href: url, target: "_blank", rel: "noreferrer", text: "↗" })),
+            " ", h("a", { href: url, target: "_blank", rel: "noreferrer", text: "↗" }),
+            e.site === "nudostar" && e.last_num ? h("div", { class: "ennu-small", text: "alter Scraper: bis #" + e.last_num }) : null),
           h("td", { class: "ennu-small", text: e.site === "nudostar" ? e.folder : "" }),
-          h("td", { text: e.baseline_pending ? "Startpunkt beim nächsten Lauf" : e.site === "nudostar" ? "bis #" + e.last_num : e.seen_count + " Alben" }),
-          h("td", { class: "ennu-small", text: fmtTime(e.last_checked) }),
-          h("td", { class: "ennu-small", text: e.last_result || "" }),
+          h("td", { text: counted ? e.imported_count + " / " + e.total_count : "-" }),
+          h("td", null, counted ? h("span", { class: "ennu-badge " + (e.new_count ? "ennu-st-missing" : "ennu-ok"), text: String(e.new_count) }) : "?"),
+          h("td", { class: "ennu-small", title: e.last_result || "", text: fmtTime(e.last_checked) }),
           h("td", null,
-            h("button", { class: "btn btn-sm btn-link", title: "jetzt prüfen", onclick: function () {
-              guarded(async function () { var r = await op({ mode: "watch_run", only: [{ site: e.site, key: e.key }] }); setMessage("ok", "Prüfung gestartet (Job " + r.job_id + ")"); });
+            h("button", { class: "btn btn-sm btn-link", title: "jetzt zählen (lädt nichts herunter)", onclick: function () {
+              guarded(async function () { var r = await op({ mode: "watch_check_now", only: [{ site: e.site, key: e.key }] }); await loadWatch(); setMessage("ok", (e.label || e.key) + ": " + ((r.results[0] || {}).result || "")); });
             } }, "↻"),
             h("button", { class: "btn btn-sm btn-link", title: "entfernen", onclick: function () {
-              if (!confirm((e.label || e.key) + " aus der Watchlist entfernen?")) return;
+              if (!confirm((e.label || e.key) + " aus der Liste entfernen?")) return;
               guarded(async function () { await op({ mode: "watch_remove", site: e.site, key: e.key }); await loadWatch(); });
             } }, "✕")));
       }))));
@@ -541,7 +556,7 @@
 
     var m = S.migration;
     if (m) {
-      var opts = { fromStart: true, onlyNew: false, watchModels: true, watchUsers: true, queueAlbums: true };
+      var opts = { onlyNew: false, watchModels: true, watchUsers: true, albums: true };
       function cb(k, label) {
         return h("label", { class: "ennu-small ennu-block" },
           h("input", { type: "checkbox", checked: opts[k], onchange: function (ev) { opts[k] = ev.target.checked; } }), " " + label);
@@ -557,18 +572,17 @@
             m.nudostar.slice(0, 500).map(function (n) { return h("div", { text: "nudostar: " + n.slug + (n.folder !== n.slug ? " → " + n.folder : "") + (n.num ? " (bis #" + n.num + ")" : "") }); }),
             m.erome_users.map(function (u) { return h("div", { text: "erome user: " + u }); }),
             m.erome_albums.map(function (a) { return h("div", { text: "erome album: " + a }); }))),
-        cb("watchModels", "NudoStar-Models in die Watchlist"),
-        cb("fromStart", "NudoStar: alle Bilder von vorne (#1) laden - gespeicherten DB-Stand und Lesezeichen-Nummern ignorieren (bereits vorhandene Dateien im Zielordner werden übersprungen)"),
-        cb("watchUsers", "erome-User in die Watchlist"),
-        cb("queueAlbums", "erome-Alben direkt importieren (Warteschlange)"),
-        cb("onlyNew", "erome-User: nur künftige Alben laden (sonst alle). Gilt für NudoStar nur, wenn 'von vorne' aus ist."),
+        h("p", { class: "ennu-small", text: "Es wird nur in deine Liste übernommen - heruntergeladen wird nichts. NudoStar: alle Bilder, die noch nicht in Stash importiert sind, gelten als neu (also ab #1); der Stand des alten Scrapers wird nur als Info gespeichert." }),
+        cb("watchModels", "NudoStar-Models in meine Liste"),
+        cb("watchUsers", "erome-User in meine Liste"),
+        cb("albums", "erome-Alben in meine Liste"),
+        cb("onlyNew", "erome-User: vorhandene Alben als bekannt markieren (nur künftige zählen als neu)"),
         h("button", { class: "btn btn-primary", onclick: function () {
           guarded(async function () {
             var st = await op({ mode: "migrate_apply", options: opts });
             S.migration = null;
             setMessage("ok", "Übernommen: " + st.nudostar_added + " Models neu, " + st.nudostar_updated + " aktualisiert, " +
-              st.erome_users_added + " erome-User, " + st.erome_albums_queued + " Alben eingereiht, " + st.skipped + " übersprungen. " +
-              "Jetzt im Tab Watchlist 'Alle jetzt prüfen' bzw. in der Warteschlange 'starten'.");
+              st.erome_users_added + " erome-User, " + st.erome_albums_added + " erome-Alben, " + st.skipped + " schon vorhanden. Weiter im Tab 'Meine Liste'.");
           });
         } }, "Übernehmen")));
     }
@@ -579,9 +593,9 @@
       body.appendChild(h("table", { class: "table table-sm ennu-table ennu-kv" }, h("tbody", null,
         [["Version", env.version], ["Bilder-Ordner", env.imagePath || "(nicht gesetzt)"], ["Video-Ordner", env.videoPath || "(nicht gesetzt)"],
          ["erome-Uploader als", env.uploaderAs], ["Import-Markierungs-Tag", env.markerTag || "(keiner)"],
-         ["Unbekannte Tags automatisch anlegen (Watchlist/Bulk)", env.autoCreateTags ? "ja" : "nein"],
+         ["Unbekannte Tags automatisch anlegen (nur Massen-Download-Task)", env.autoCreateTags ? "ja" : "nein"],
          ["erome-Videos überspringen", env.skipVideos ? "ja" : "nein"],
-         ["Daten-Ordner", env.dataDir], ["Importierte Dateien", env.history], ["Watchlist", env.watchlist],
+         ["Daten-Ordner", env.dataDir], ["Importierte Dateien", env.history], ["Meine Liste", env.watchlist],
          ["Warteschlange", JSON.stringify(env.queue)]].map(function (kv) {
           return h("tr", null, h("th", { text: kv[0] }), h("td", { text: String(kv[1]) }));
         }))));

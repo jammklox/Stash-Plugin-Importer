@@ -14,7 +14,7 @@ import re
 import sqlite3
 import tempfile
 
-import importer
+import watchlist
 from sites import erome, nudostar
 
 URL_RE = re.compile(r"https?://[^\s\"'<>\\]+", re.I)
@@ -111,58 +111,45 @@ def summarize(result):
 
 
 def apply(store, data_dir, options):
+    """Only records entries in the plugin's list - downloads nothing.
+
+    NudoStar: everything not yet imported into Stash counts as "new", i.e. all
+    images are offered again from #1. The old scraper's progress (num) is kept
+    as information only (last_num).
+    erome: users and bookmarked albums become list entries.
+    """
     path = os.path.join(data_dir, "migration_preview.json")
     if not os.path.exists(path):
         raise ValueError("Keine Vorschau vorhanden - Datei bitte erneut hochladen.")
     with open(path, encoding="utf-8") as fh:
         result = json.load(fh)
-    # fromStart (default): every NudoStar model is downloaded again from image #1,
-    # ignoring the old scraper's progress and bookmark numbers. Files that already
-    # exist in the target folder are skipped by the downloader anyway.
-    from_start = bool(options.get("fromStart", True))
-    only_new = bool(options.get("onlyNew")) and not from_start
-    use_albums = bool(options.get("queueAlbums", True))
-    use_users = bool(options.get("watchUsers", True))
+    only_new_users = bool(options.get("onlyNew"))
     use_models = bool(options.get("watchModels", True))
+    use_users = bool(options.get("watchUsers", True))
+    use_albums = bool(options.get("albums", True))
     stats = {"nudostar_added": 0, "nudostar_updated": 0, "erome_users_added": 0,
-             "erome_albums_queued": 0, "skipped": 0}
+             "erome_albums_added": 0, "skipped": 0}
+
+    def count(status, key):
+        if status == "added":
+            stats[key] += 1
+        elif status == "updated" and key == "nudostar_added":
+            stats["nudostar_updated"] += 1
+        else:
+            stats["skipped"] += 1
 
     if use_models:
         for e in result["nudostar"].values():
-            if from_start:
-                status = store.watch_upsert("nudostar", e["slug"], folder=e["folder"])
-                store.watch_set("nudostar", e["slug"], last_num=0, baseline_pending=0)
-                if status == "unchanged":
-                    status = "updated"
-            elif e["source"] == "accounts-db":
-                # num = already downloaded by the old scraper -> continue after it
-                status = store.watch_upsert("nudostar", e["slug"], folder=e["folder"],
-                                            last_num=e["num"])
-            else:
-                status = store.watch_upsert("nudostar", e["slug"], folder=e["folder"],
-                                            baseline_pending=only_new)
-            if status == "added":
-                stats["nudostar_added"] += 1
-            elif status == "updated":
-                stats["nudostar_updated"] += 1
-            else:
-                stats["skipped"] += 1
-
+            status = store.watch_upsert("nudostar", e["slug"], folder=e["folder"],
+                                        last_num=e.get("num") or None)
+            count(status, "nudostar_added")
     if use_users:
         for user in result["erome_users"]:
-            status = store.watch_upsert("erome", user, baseline_pending=only_new)
-            if status == "added":
-                stats["erome_users_added"] += 1
-
+            count(store.watch_upsert("erome", user, baseline_pending=only_new_users),
+                  "erome_users_added")
     if use_albums:
-        done = {r[0] for r in store.db.execute(
-            "SELECT DISTINCT page_url FROM history WHERE site='erome'")}
         for album_id in result["erome_albums"]:
-            if erome.album_url(album_id) in done:
-                stats["skipped"] += 1
-                continue
-            importer.enqueue_lazy_erome(store, album_id)
-            stats["erome_albums_queued"] += 1
+            count(store.watch_upsert(watchlist.ALBUM_SITE, album_id), "erome_albums_added")
 
     os.remove(path)
     return stats

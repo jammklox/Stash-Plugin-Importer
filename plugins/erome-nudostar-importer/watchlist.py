@@ -1,4 +1,9 @@
-"""Watchlist: fetch only new NudoStar images / new erome albums."""
+"""Watchlist ("Meine Liste"): NudoStar models, erome users and bookmarked erome albums.
+
+check()    - count only: total / already imported / new per entry. Downloads nothing.
+download() - optional bulk mode (separate Stash task): queue everything not yet
+             imported and download it with automatic metadata (no review).
+"""
 
 import time
 
@@ -6,86 +11,135 @@ import importer
 import plog
 from sites import SiteError, erome, nudostar
 
-
-def _check_nudostar(stash, store, config, client, w):
-    slug = w["key"]
-    model = nudostar.fetch_model(client, slug)
-    count = model["count"]
-    if not count:
-        count = nudostar.probe_count(client, slug, int(w["last_num"] or 0) + 1)
-        model["count"] = count
-    last = int(w["last_num"] or 0)
-    if model["name"] and (not w["label"] or w["label"] == slug):
-        store.watch_set("nudostar", slug, label=model["name"])
-    if w["baseline_pending"]:
-        store.watch_set("nudostar", slug, last_num=count, baseline_pending=0)
-        return "Startpunkt gesetzt (%d Bilder vorhanden)" % count
-    if count <= last:
-        return "keine neuen Bilder (%d)" % count
-    items = nudostar.model_items(model, last + 1, count)
-    draft = nudostar.draft_metadata(model)
-    draft["auto"] = True
-    reviewed = importer.review(stash, store, config, draft)
-    info = dict(model, folder=w["folder"] or slug)
-    payload = importer.build_payload(config, "nudostar", info, items, reviewed,
-                                     watch={"site": "nudostar", "key": slug,
-                                            "last_num": count})
-    store.enqueue("nudostar", model["page_url"] + "#%d-%d" % (last + 1, count),
-                  "%s (%d neu)" % (model["name"], len(items)), payload)
-    return "%d neue Bilder eingereiht" % len(items)
+ALBUM_SITE = "erome-album"
 
 
-def _check_erome(store, client, w):
-    user = w["key"]
-    seen = set(w["seen"])
-    new_ids = []
-    page = 1
-    while True:
-        listing = erome.fetch_listing(client, {"type": "user", "user": user}, page)
-        ids = [a["id"] for a in listing["albums"]]
-        fresh = [i for i in ids if i not in seen and i not in new_ids]
-        new_ids.extend(fresh)
-        if not listing["has_more"] or (seen and not fresh) or page >= 200:
-            break
-        page += 1
-    if w["baseline_pending"]:
-        store.watch_set("erome", user, seen=list(seen | set(new_ids)), baseline_pending=0)
-        return "Startpunkt gesetzt (%d Alben vorhanden)" % len(new_ids)
-    for album_id in reversed(new_ids):  # oldest first
-        importer.enqueue_lazy_erome(store, album_id,
-                                    watch={"site": "erome", "key": user,
-                                           "seen_add": [album_id]})
-    return "%d neue Alben eingereiht" % len(new_ids) if new_ids else "keine neuen Alben"
-
-
-def update(stash, store, config, only=None):
-    """only: optional list of {"site":..,"key":..} to restrict the run."""
-    config.require()
-    client = config.client()
+def _select(store, config, only):
     entries = [w for w in store.watch_list() if w["enabled"]]
     if only:
         wanted = {(o["site"], o["key"]) for o in only}
-        entries = [w for w in entries if (w["site"], w["key"]) in wanted]
-    else:
-        # oldest check first; limit per run so huge watchlists are worked off gradually
-        entries.sort(key=lambda w: w["last_checked"] or 0)
-        if config.watch_batch > 0 and len(entries) > config.watch_batch:
-            plog.info("Checking %d of %d watchlist entries this run (setting 'Watchlist entries per run')."
-                      % (config.watch_batch, len(entries)))
-            entries = entries[:config.watch_batch]
+        return [w for w in entries if (w["site"], w["key"]) in wanted]
+    entries.sort(key=lambda w: w["last_checked"] or 0)  # least recently checked first
+    if config.watch_batch > 0 and len(entries) > config.watch_batch:
+        plog.info("Checking %d of %d entries this run (setting 'Watchlist entries per run')."
+                  % (config.watch_batch, len(entries)))
+        entries = entries[:config.watch_batch]
+    return entries
+
+
+def _user_album_ids(client, user):
+    ids = []
+    for album_id in erome.iter_user_album_ids(client, user):
+        if album_id not in ids:
+            ids.append(album_id)
+    return ids
+
+
+# ------------------------------------------------------------------- count
+def _count_nudostar(store, client, w):
+    slug = w["key"]
+    model = nudostar.fetch_model(client, slug)
+    total = model["count"] or nudostar.probe_count(client, slug, 1)
+    imported = store.count_history("nudostar:%s:" % slug)
+    fields = {"total_count": total, "imported_count": imported,
+              "new_count": max(0, total - imported)}
+    if model["name"] and (not w["label"] or w["label"] == slug):
+        fields["label"] = model["name"]
+    store.watch_set("nudostar", slug, **fields)
+    return "%d Bilder, %d importiert, %d neu" % (total, imported, fields["new_count"])
+
+
+def _count_erome_user(store, client, w, imported_ids):
+    user = w["key"]
+    ids = _user_album_ids(client, user)
+    seen = set(w["seen"])
+    if w["baseline_pending"]:
+        seen |= set(ids)
+        store.watch_set("erome", user, seen=list(seen), baseline_pending=0)
+    imported = sum(1 for i in ids if i in imported_ids)
+    new = sum(1 for i in ids if i not in imported_ids and i not in seen)
+    store.watch_set("erome", user, total_count=len(ids), imported_count=imported,
+                    new_count=new)
+    return "%d Alben, %d importiert, %d neu" % (len(ids), imported, new)
+
+
+def _count_album(store, w, imported_ids):
+    done = w["key"] in imported_ids
+    store.watch_set(ALBUM_SITE, w["key"], total_count=1, imported_count=1 if done else 0,
+                    new_count=0 if done else 1)
+    return "importiert" if done else "noch nicht importiert"
+
+
+def check(store, config, only=None):
+    client = config.client()
+    entries = _select(store, config, only)
+    imported_ids = store.imported_album_ids()
     results = []
     for n, w in enumerate(entries, 1):
         try:
             if w["site"] == "nudostar":
-                result = _check_nudostar(stash, store, config, client, w)
+                result = _count_nudostar(store, client, w)
+            elif w["site"] == "erome":
+                result = _count_erome_user(store, client, w, imported_ids)
             else:
-                result = _check_erome(store, client, w)
+                result = _count_album(store, w, imported_ids)
         except SiteError as exc:
             result = "Fehler: %s" % exc
             plog.warning("%s/%s: %s" % (w["site"], w["key"], exc))
         store.watch_set(w["site"], w["key"], last_checked=time.time(), last_result=result)
         plog.info("%s %s: %s" % (w["site"], w["label"] or w["key"], result))
         results.append({"site": w["site"], "key": w["key"], "result": result})
-        plog.progress(n / max(1, len(entries)) * 0.3)
-    processed = importer.process_queue(stash, store, config)
-    return {"checked": len(results), "results": results, "queue": processed}
+        plog.progress(n / max(1, len(entries)))
+    return {"checked": len(results), "results": results}
+
+
+# ---------------------------------------------------------------- download
+def download(stash, store, config, only=None):
+    """Bulk mode: queue all not-yet-imported content of the selected entries."""
+    config.require()
+    client = config.client()
+    entries = _select(store, config, only)
+    imported_ids = store.imported_album_ids()
+    queued_ids = []
+    for n, w in enumerate(entries, 1):
+        try:
+            if w["site"] == "nudostar":
+                model = nudostar.fetch_model(client, w["key"])
+                if not model["count"]:
+                    model["count"] = nudostar.probe_count(client, w["key"], 1)
+                items = nudostar.model_items(model)
+                done = store.imported_keys(i["key"] for i in items)
+                items = [i for i in items if i["key"] not in done]
+                if items:
+                    draft = nudostar.draft_metadata(model)
+                    draft["auto"] = True
+                    reviewed = importer.review(stash, store, config, draft)
+                    info = dict(model, folder=w["folder"] or w["key"])
+                    payload = importer.build_payload(config, "nudostar", info, items, reviewed)
+                    queued_ids.append(store.enqueue(
+                        "nudostar", model["page_url"] + "#auto",
+                        "%s (%d neu)" % (model["name"], len(items)), payload))
+                result = "%d Bilder eingereiht" % len(items)
+            elif w["site"] == "erome":
+                seen = set(w["seen"])
+                new = [i for i in _user_album_ids(client, w["key"])
+                       if i not in imported_ids and i not in seen]
+                for album_id in reversed(new):
+                    queued_ids.append(importer.enqueue_lazy_erome(
+                        store, album_id, watch={"site": "erome", "key": w["key"],
+                                                "seen_add": [album_id]}))
+                result = "%d Alben eingereiht" % len(new)
+            else:
+                if w["key"] in imported_ids:
+                    result = "bereits importiert"
+                else:
+                    queued_ids.append(importer.enqueue_lazy_erome(store, w["key"]))
+                    result = "eingereiht"
+        except SiteError as exc:
+            result = "Fehler: %s" % exc
+        store.watch_set(w["site"], w["key"], last_checked=time.time(), last_result=result)
+        plog.info("%s %s: %s" % (w["site"], w["label"] or w["key"], result))
+        plog.progress(n / max(1, len(entries)) * 0.2)
+    processed = importer.process_queue(stash, store, config, entry_ids=queued_ids) \
+        if queued_ids else {"processed": 0}
+    return {"queued": len(queued_ids), "queue": processed}

@@ -67,6 +67,10 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(watchlist)")}
+        for col in ("total_count", "imported_count", "new_count"):
+            if col not in cols:  # added in 0.2.0: results of the count-only check
+                self.db.execute("ALTER TABLE watchlist ADD COLUMN %s INTEGER" % col)
         self.db.commit()
 
     def close(self):
@@ -91,6 +95,17 @@ class Store:
             [(e["key"], e.get("site"), e.get("page_url"), e.get("path"), now)
              for e in entries])
         self.db.commit()
+
+    def count_history(self, prefix):
+        return self.db.execute("SELECT count(*) FROM history WHERE media_key LIKE ?",
+                               (prefix + "%",)).fetchone()[0]
+
+    def imported_album_ids(self):
+        ids = set()
+        for (url,) in self.db.execute(
+                "SELECT DISTINCT page_url FROM history WHERE site='erome'"):
+            ids.add((url or "").rstrip("/").rsplit("/", 1)[-1])
+        return ids
 
     def forget_history(self, prefix):
         self.db.execute("DELETE FROM history WHERE media_key LIKE ?", (prefix + "%",))

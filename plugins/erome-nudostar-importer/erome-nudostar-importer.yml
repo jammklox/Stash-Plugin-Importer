@@ -1,6 +1,6 @@
 name: Erome & NudoStar Importer
-description: Browse erome albums and NudoStar models inside Stash and import images and videos with tags, performers and studios. Includes a watchlist for new content and an importer for old scraper databases and Firefox bookmarks.
-version: 0.1.0
+description: Browse erome albums and NudoStar models inside Stash and import images and videos with tags, performers and studios. Select single files, review metadata, then download in full quality. Keeps a list of models/users/albums (importable from an old scraper DB and Firefox bookmarks).
+version: 0.2.0
 url: https://github.com/jammklox/Stash-Plugin-Importer
 
 exec:
@@ -38,7 +38,7 @@ settings:
 
   autoCreateTags:
     displayName: Auto-create unknown tags (watchlist / bulk imports)
-    description: For imports without review (watchlist, bookmarks, "import all albums"), create erome hashtags that do not exist in Stash. Off = only existing or mapped tags are used.
+    description: Only for the optional bulk task "Download new watchlist content" (no review) - create erome hashtags that do not exist in Stash. Off = only existing or mapped tags are used.
     type: BOOLEAN
 
   requestDelayMs:
@@ -48,7 +48,7 @@ settings:
 
   watchlistBatch:
     displayName: Watchlist entries per run
-    description: How many watchlist entries one "Update watchlist" run checks (least recently checked first). 0 uses 500, -1 = all.
+    description: How many list entries one "Check watchlist" / "Download new watchlist content" run handles (least recently checked first). 0 uses 500, -1 = all.
     type: NUMBER
 
   dataPath:
@@ -57,10 +57,15 @@ settings:
     type: STRING
 
 tasks:
-  - name: Update watchlist
-    description: Check all watched NudoStar models and erome users for new content and import it.
+  - name: Check watchlist
+    description: Count only - how many images/albums each list entry has and how many are already imported. Downloads nothing.
     defaultArgs:
-      mode: update_watchlist
+      mode: check_watchlist
+
+  - name: Download new watchlist content
+    description: OPTIONAL bulk mode - downloads everything not yet imported for the next batch of list entries, with automatic metadata and WITHOUT review.
+    defaultArgs:
+      mode: download_watchlist
 
   - name: Process import queue
     description: Download all pending imports, then scan them into Stash.

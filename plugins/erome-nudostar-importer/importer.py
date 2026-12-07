@@ -504,6 +504,8 @@ def finalize_entry(stash, store, config, entry):
                         "path": f["path"]} for f in files
                        if os.path.normpath(f["path"]) in found_paths])
 
+    _refresh_list_counts(store, site, payload)
+
     watch = payload.get("watch")
     if watch:
         current = store.watch_get(watch["site"], watch["key"])
@@ -524,6 +526,22 @@ def finalize_entry(stash, store, config, entry):
         summary += ", %d Download-Fehler" % len(payload["errors"])
     return {"gallery_id": gallery_id, "images": len(images), "scenes": len(scenes),
             "missing": missing, "summary": summary}
+
+
+def _refresh_list_counts(store, site, payload):
+    """Keep 'imported / new' of the matching list entry current after an import."""
+    if site == "nudostar":
+        slug = nudostar.parse_url(payload["source_url"])["slug"]
+        w = store.watch_get("nudostar", slug)
+        if w and w.get("total_count") is not None:
+            imported = store.count_history("nudostar:%s:" % slug)
+            store.watch_set("nudostar", slug, imported_count=imported,
+                            new_count=max(0, int(w["total_count"]) - imported))
+    else:
+        album_id = erome.parse_url(payload["source_url"])["id"]
+        if store.watch_get("erome-album", album_id):
+            store.watch_set("erome-album", album_id, total_count=1, imported_count=1,
+                            new_count=0)
 
 
 def finalize(stash, store, config):

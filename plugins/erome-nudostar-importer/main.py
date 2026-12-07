@@ -7,6 +7,7 @@ Stash writes {"server_connection": {...}, "args": {...}} to stdin and reads
 import json
 import os
 import sys
+import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -19,7 +20,8 @@ from sites import SiteError, erome, nudostar  # noqa: E402
 from stash_api import Stash, StashError  # noqa: E402
 from store import Store, default_data_dir  # noqa: E402
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
+CHECK_TASK = "Check watchlist"
 
 
 def _items_for(config, site, info, selected):
@@ -80,27 +82,21 @@ def handle(mode, args, stash, store, config, data_dir):
         importer.remember_mappings(store, reviewed)
         payload = importer.build_payload(config, site, info, items, reviewed,
                                          organized=args.get("organized"))
-        source = payload["source_url"]
-        if site == "nudostar":
-            source += "#sel-%d" % len(items) if args.get("selected") else ""
+        # unique queue key per manual import (several partial imports of one model/album)
+        source = "%s#manual-%d" % (payload["source_url"], int(time.time() * 1000))
         entry_id = store.enqueue(site, source, payload["title"], payload)
         if args.get("watch") and site == "nudostar":
-            store.watch_upsert("nudostar", info["slug"], label=info["name"],
-                               last_num=max(i["num"] for i in items))
-        job = stash.run_task(importer.PROCESS_TASK, {"mode": "process"}) \
-            if args.get("start", True) else None
+            store.watch_upsert("nudostar", info["slug"], label=info["name"])
+        # process only this import, not everything else that may wait in the queue
+        job = stash.run_task(importer.PROCESS_TASK, {"mode": "process", "ids": str(entry_id)})
         return {"entry_id": entry_id, "job_id": job, "files": len(items)}
 
-    if mode == "enqueue_albums":
-        config.require()
-        ids = [i for i in (args.get("ids") or []) if i]
-        for album_id in ids:
-            importer.enqueue_lazy_erome(store, album_id)
-        job = stash.run_task(importer.PROCESS_TASK, {"mode": "process"}) if ids else None
-        return {"queued": len(ids), "job_id": job}
-
     if mode == "start_queue":
-        return {"job_id": stash.run_task(importer.PROCESS_TASK, {"mode": "process"})}
+        ids = [str(r["id"]) for r in store.queue_entries(["pending", "downloading"], 10000)]
+        if not ids:
+            raise ValueError("Keine wartenden Einträge.")
+        return {"job_id": stash.run_task(importer.PROCESS_TASK,
+                                         {"mode": "process", "ids": ",".join(ids)})}
 
     if mode == "queue_list":
         rows = store.queue_entries(limit=int(args.get("limit") or 200))
@@ -118,10 +114,15 @@ def handle(mode, args, stash, store, config, data_dir):
         return {"ok": True}
 
     if mode == "queue_retry":
+        ids = []
         for row in store.queue_entries(["failed", "downloading", "downloaded"], 10000):
             if args.get("id") is None or row["id"] == int(args["id"]):
                 store.update_queue(row["id"], "pending", message="")
-        return {"job_id": stash.run_task(importer.PROCESS_TASK, {"mode": "process"})}
+                ids.append(str(row["id"]))
+        if not ids:
+            return {"job_id": None}
+        return {"job_id": stash.run_task(importer.PROCESS_TASK,
+                                         {"mode": "process", "ids": ",".join(ids)})}
 
     if mode == "watch_list":
         rows = store.watch_list()
@@ -138,6 +139,8 @@ def handle(mode, args, stash, store, config, data_dir):
             parsed = erome.parse_url(key)
             if parsed and parsed["type"] == "user":
                 key = parsed["user"]
+            elif parsed and parsed["type"] == "album":
+                site, key = watchlist.ALBUM_SITE, parsed["id"]
         if not key:
             raise ValueError("Leerer Name")
         status = store.watch_upsert(site, key, label=args.get("label") or key,
@@ -160,11 +163,15 @@ def handle(mode, args, stash, store, config, data_dir):
         store.watch_delete(args["site"], args["key"])
         return {"ok": True}
 
+    if mode == "watch_check_now":
+        # count-only check of single entries, synchronous (no Stash job)
+        return watchlist.check(store, config, args.get("only") or [])
+
     if mode == "watch_run":
-        task_args = {"mode": "update_watchlist"}
+        task_args = {"mode": "check_watchlist"}
         if args.get("only"):
             task_args["only"] = json.dumps(args["only"])
-        return {"job_id": stash.run_task("Update watchlist", task_args)}
+        return {"job_id": stash.run_task(CHECK_TASK, task_args)}
 
     if mode == "migrate_analyze":
         return migrate.analyze(data_dir, args.get("filename") or "upload", args["data"])
@@ -181,16 +188,24 @@ def handle(mode, args, stash, store, config, data_dir):
 
     # ------------------------------------------------------------ tasks
     if mode == "process":
-        return importer.process_queue(stash, store, config)
+        ids = [int(i) for i in str(args.get("ids") or "").split(",") if i.strip()]
+        if not ids:
+            # started by hand from Stash's task list: process all waiting entries
+            ids = [r["id"] for r in store.queue_entries(["pending", "downloading"], 10000)]
+        if not ids:
+            return {"processed": 0}
+        return importer.process_queue(stash, store, config, entry_ids=ids)
 
     if mode == "finalize":
         return importer.finalize(stash, store, config)
 
-    if mode == "update_watchlist":
+    if mode in ("check_watchlist", "download_watchlist"):
         only = args.get("only")
         if isinstance(only, str) and only:
             only = json.loads(only)
-        return watchlist.update(stash, store, config, only or None)
+        if mode == "check_watchlist":
+            return watchlist.check(store, config, only or None)
+        return watchlist.download(stash, store, config, only or None)
 
     raise ValueError("Unknown mode: %s" % mode)
 

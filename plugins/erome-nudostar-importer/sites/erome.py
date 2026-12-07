@@ -128,7 +128,9 @@ def fetch_album(client, album_id):
             if not media:
                 continue
             kind = "image"
-            thumb = media
+            # small preview (…/thumbs/ID.jpg); the full image is only fetched on import
+            head, _, tail = media.rpartition("/")
+            thumb = head + "/thumbs/" + tail if head else media
             ext = _ext(media, ".jpg")
         if timestamp is None:
             ts = re.search(r"\?v=(\d{9,})", media) or re.search(r"\?v=(\d{9,})", thumb or "")
