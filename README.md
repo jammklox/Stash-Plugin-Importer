@@ -45,7 +45,8 @@ Missing performers, studios and tags are never created silently in the manual fl
 
 Tab *Migration & settings* accepts:
 
-- `accounts_v2.db` / `accounts.db` of the classic NudoStar scraper (`accounts(acc, folder, num, newnum)`): every account goes to the watchlist and continues **after** the stored `num`, keeping the folder name.
+- `accounts_v2.db` / `accounts.db` of the classic NudoStar scraper (`accounts(acc, folder, num, newnum)`): every account goes to the watchlist, keeping the folder name.
+  By default (*download everything from #1*) all images are fetched again from the first one; the stored `num` and bookmark numbers are ignored. Turn the option off to continue after the stored `num` instead.
 - Firefox bookmarks: *Bookmarks → Manage bookmarks → Import and Backup → Export bookmarks to HTML* (or *Backup* as JSON), or `places.sqlite` copied while Firefox is closed. NudoStar model links → watchlist, erome user links → watchlist, erome album links → import queue.
 
 Option *only future content* sets the starting point on the first watchlist run instead of downloading everything.

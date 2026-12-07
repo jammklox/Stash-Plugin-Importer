@@ -116,7 +116,11 @@ def apply(store, data_dir, options):
         raise ValueError("Keine Vorschau vorhanden - Datei bitte erneut hochladen.")
     with open(path, encoding="utf-8") as fh:
         result = json.load(fh)
-    only_new = bool(options.get("onlyNew"))
+    # fromStart (default): every NudoStar model is downloaded again from image #1,
+    # ignoring the old scraper's progress and bookmark numbers. Files that already
+    # exist in the target folder are skipped by the downloader anyway.
+    from_start = bool(options.get("fromStart", True))
+    only_new = bool(options.get("onlyNew")) and not from_start
     use_albums = bool(options.get("queueAlbums", True))
     use_users = bool(options.get("watchUsers", True))
     use_models = bool(options.get("watchModels", True))
@@ -125,7 +129,12 @@ def apply(store, data_dir, options):
 
     if use_models:
         for e in result["nudostar"].values():
-            if e["source"] == "accounts-db":
+            if from_start:
+                status = store.watch_upsert("nudostar", e["slug"], folder=e["folder"])
+                store.watch_set("nudostar", e["slug"], last_num=0, baseline_pending=0)
+                if status == "unchanged":
+                    status = "updated"
+            elif e["source"] == "accounts-db":
                 # num = already downloaded by the old scraper -> continue after it
                 status = store.watch_upsert("nudostar", e["slug"], folder=e["folder"],
                                             last_num=e["num"])

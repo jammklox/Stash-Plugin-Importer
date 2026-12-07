@@ -541,7 +541,7 @@
 
     var m = S.migration;
     if (m) {
-      var opts = { onlyNew: false, watchModels: true, watchUsers: true, queueAlbums: true };
+      var opts = { fromStart: true, onlyNew: false, watchModels: true, watchUsers: true, queueAlbums: true };
       function cb(k, label) {
         return h("label", { class: "ennu-small ennu-block" },
           h("input", { type: "checkbox", checked: opts[k], onchange: function (ev) { opts[k] = ev.target.checked; } }), " " + label);
@@ -557,10 +557,11 @@
             m.nudostar.slice(0, 500).map(function (n) { return h("div", { text: "nudostar: " + n.slug + (n.folder !== n.slug ? " → " + n.folder : "") + (n.num ? " (bis #" + n.num + ")" : "") }); }),
             m.erome_users.map(function (u) { return h("div", { text: "erome user: " + u }); }),
             m.erome_albums.map(function (a) { return h("div", { text: "erome album: " + a }); }))),
-        cb("watchModels", "NudoStar-Models in die Watchlist (aus DB: ab dem dort gespeicherten Stand weiter)"),
+        cb("watchModels", "NudoStar-Models in die Watchlist"),
+        cb("fromStart", "NudoStar: alle Bilder von vorne (#1) laden - gespeicherten DB-Stand und Lesezeichen-Nummern ignorieren (bereits vorhandene Dateien im Zielordner werden übersprungen)"),
         cb("watchUsers", "erome-User in die Watchlist"),
         cb("queueAlbums", "erome-Alben direkt importieren (Warteschlange)"),
-        cb("onlyNew", "Bei neuen Einträgen aus Lesezeichen nur künftige Inhalte laden (sonst alles)"),
+        cb("onlyNew", "erome-User: nur künftige Alben laden (sonst alle). Gilt für NudoStar nur, wenn 'von vorne' aus ist."),
         h("button", { class: "btn btn-primary", onclick: function () {
           guarded(async function () {
             var st = await op({ mode: "migrate_apply", options: opts });
