@@ -1,0 +1,79 @@
+name: Erome & NudoStar Importer
+description: Browse erome albums and NudoStar models inside Stash and import images and videos with tags, performers and studios. Includes a watchlist for new content and an importer for old scraper databases and Firefox bookmarks.
+version: 0.1.0
+url: https://github.com/jammklox/Stash-Plugin-Importer
+
+exec:
+  - python
+  - "{pluginDir}/main.py"
+
+interface: raw
+errLog: info
+
+settings:
+  imagePath:
+    displayName: Download folder (images)
+    description: Absolute path on the Stash server, inside a Stash library that scans images, e.g. /mnt/medien/Bilder/Importer. Subfolders erome/<user>/<album> and nudostar/<model> are created automatically.
+    type: STRING
+
+  videoPath:
+    displayName: Download folder (videos)
+    description: Absolute path inside a Stash library that scans videos. Empty = same as the image folder. erome videos become Stash scenes and are linked to the album gallery.
+    type: STRING
+
+  skipEromeVideos:
+    displayName: Skip erome videos
+    description: Only import images from erome albums.
+    type: BOOLEAN
+
+  eromeUploaderAs:
+    displayName: erome uploader becomes
+    description: "studio (default), performer or none. Uploaders are often reposters, not the person in the album - you can change it per album in the review."
+    type: STRING
+
+  markerTag:
+    displayName: Import marker tag
+    description: Tag added to everything imported by this plugin. Empty = "Erome/NudoStar Import", "none" = no marker tag.
+    type: STRING
+
+  autoCreateTags:
+    displayName: Auto-create unknown tags (watchlist / bulk imports)
+    description: For imports without review (watchlist, bookmarks, "import all albums"), create erome hashtags that do not exist in Stash. Off = only existing or mapped tags are used.
+    type: BOOLEAN
+
+  requestDelayMs:
+    displayName: Delay between requests (ms)
+    description: Pause between requests to erome/nudostar. 0 uses 300.
+    type: NUMBER
+
+  watchlistBatch:
+    displayName: Watchlist entries per run
+    description: How many watchlist entries one "Update watchlist" run checks (least recently checked first). 0 uses 500, -1 = all.
+    type: NUMBER
+
+  dataPath:
+    displayName: Data folder (optional)
+    description: Where the watchlist, queue and history database is stored. Empty = <stash config dir>/plugin_data/erome-nudostar-importer.
+    type: STRING
+
+tasks:
+  - name: Update watchlist
+    description: Check all watched NudoStar models and erome users for new content and import it.
+    defaultArgs:
+      mode: update_watchlist
+
+  - name: Process import queue
+    description: Download all pending imports, then scan them into Stash.
+    defaultArgs:
+      mode: process
+
+  - name: Finalize imports
+    description: Apply titles, performers, studios and tags to scanned imports (runs automatically after the scan).
+    defaultArgs:
+      mode: finalize
+
+ui:
+  javascript:
+    - ui/importer.js
+  css:
+    - ui/importer.css

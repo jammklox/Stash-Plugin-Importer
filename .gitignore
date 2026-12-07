@@ -1,0 +1,6 @@
+_site/
+__pycache__/
+*.pyc
+*.db
+*.sqlite
+migration_preview.json

@@ -1,0 +1,47 @@
+name: Deploy plugin source to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "plugins/**"
+      - "build_site.sh"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Syntax check
+        run: python3 -m compileall -q plugins
+      - name: Build plugin source
+        run: |
+          chmod +x build_site.sh
+          ./build_site.sh _site/main
+          cat _site/main/index.yml
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}main/index.yml
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
