@@ -1,10 +1,21 @@
-# Erome & NudoStar Importer for Stash
+# Stash plugins
+
+Plugins for [Stash](https://stashapp.cc/). One plugin source holds all of them:
+
+Stash → **Settings → Plugins → Available Plugins → Add Source**, URL `https://jammklox.github.io/Stash-Plugin-Importer/main/index.yml`
+
+| Plugin | What it does |
+|---|---|
+| [Erome & NudoStar Importer](#erome--nudostar-importer) | browse erome / NudoStar inside Stash and import selected files with metadata |
+| [Beta Safe](plugins/beta-safe/README.md) | censors thumbnails and images with NudeNet, switchable with a navbar toggle (needs a one-time `sudo bash setup.sh` for its helper service) |
+
+## Erome & NudoStar Importer
 
 Browse **erome.com** albums and **nudostar.tv** models inside [Stash](https://stashapp.cc/), pick the images/videos you want, review the metadata and only then download them in full quality – with gallery, performers, studio and tags. A list of models / users / albums (importable from an old NudoStar scraper database and Firefox bookmarks) shows how much of each is already imported. Nothing is downloaded without you selecting it, unless you explicitly run the optional bulk task.
 
 Tested with Stash v0.32.0. Needs only Python 3 (standard library, no `pip install`).
 
-## Installation
+### Installation
 
 1. Stash → **Settings → Plugins → Available Plugins → Add Source**
    - Name: `Erome & NudoStar`
@@ -17,7 +28,7 @@ Tested with Stash v0.32.0. Needs only Python 3 (standard library, no `pip instal
 
 If Stash cannot run the plugin, set *Settings → System → Python executable path* to `/usr/bin/python3`.
 
-## What gets imported
+### What gets imported
 
 | Source | Stash |
 |---|---|
@@ -35,7 +46,7 @@ NudoStar has no tags or categories, so only performer data is available there.
 
 Missing performers, studios and tags are never created silently in the manual flow – you confirm them in the review.
 
-## Workflow
+### Workflow
 
 1. **Open** an erome album / user / search URL, a NudoStar model URL or model name – or click an entry in *My list*. You see small preview thumbnails; already imported files are marked.
 2. **Select** single files (or all / only new), click *Review metadata* and set performers, studio, tags, title, date.
@@ -44,7 +55,7 @@ Missing performers, studios and tags are never created silently in the manual fl
 
 Optional: the task **Download new watchlist content** downloads everything not yet imported for the next batch of list entries with automatic metadata and **without review**. Only run or schedule it if you want that.
 
-## Migration (old scraper / bookmarks)
+### Migration (old scraper / bookmarks)
 
 Tab *Migration & settings* accepts:
 
@@ -57,7 +68,7 @@ Option *erome users: mark existing albums as known* makes only future albums cou
 
 Tip: copy existing NudoStar folders to `<image folder>/nudostar/<folder>/` before the first run – existing files are not downloaded again.
 
-## Settings
+### Settings
 
 | Setting | Default | |
 |---|---|---|
@@ -71,7 +82,7 @@ Tip: copy existing NudoStar folders to `<image folder>/nudostar/<folder>/` befor
 | Watchlist entries per run | 500 | entries per *Check* / bulk run, `-1` = all |
 | Data folder | `<stash config>/plugin_data/erome-nudostar-importer` | watchlist, queue, history, mappings (SQLite) |
 
-## Development
+### Development
 
 ```
 plugins/erome-nudostar-importer/

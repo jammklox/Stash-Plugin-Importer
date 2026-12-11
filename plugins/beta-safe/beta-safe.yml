@@ -1,0 +1,49 @@
+name: Beta Safe
+description: Censors image, scene, performer, gallery and group thumbnails and full images with NudeNet (presets, blur/pixelate/bars), switchable with a Beta Safe toggle in the navbar. Originals are never modified. Needs the Beta Safe helper (one-time sudo bash setup.sh), then open Stash on port 9998.
+version: 0.1.0
+url: https://github.com/jammklox/Stash-Plugin-Importer
+
+exec:
+  - python
+  - "{pluginDir}/task.py"
+
+interface: raw
+errLog: info
+
+settings:
+  helperPort:
+    displayName: Helper port
+    description: Port of the Beta Safe helper (setup.sh --port). 0 uses 9998. Open Stash via this port to get censoring.
+    type: NUMBER
+
+tasks:
+  - name: Detect new media
+    description: Find images, scenes, performers, galleries and groups that are new or changed and run NudeNet on them (in the background of the helper).
+    defaultArgs:
+      mode: detect_new
+
+  - name: Detect all media
+    description: Queue every item that has no detections yet (first full pass). Runs in the background of the helper, low priority.
+    defaultArgs:
+      mode: detect_all
+
+  - name: Re-detect everything
+    description: Throw away all stored detections and run NudeNet again on everything (e.g. after switching the model).
+    defaultArgs:
+      mode: redetect_all
+
+  - name: Pre-render active preset
+    description: Render censored thumbnails for the active preset in advance (optional - thumbnails are also rendered on first view).
+    defaultArgs:
+      mode: prerender
+
+  - name: Clean up cache
+    description: Delete rendered files of deleted or edited presets and trim the cache to its size limit.
+    defaultArgs:
+      mode: cleanup
+
+ui:
+  javascript:
+    - ui/beta-safe.js
+  css:
+    - ui/beta-safe.css
