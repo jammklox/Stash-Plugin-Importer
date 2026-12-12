@@ -20,7 +20,7 @@ from sites import SiteError, erome, nudostar  # noqa: E402
 from stash_api import Stash, StashError  # noqa: E402
 from store import Store, default_data_dir  # noqa: E402
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 CHECK_TASK = "Check watchlist"
 
 
@@ -33,6 +33,39 @@ def _items_for(config, site, info, selected):
         wanted = set(selected)
         items = [i for i in items if i["key"] in wanted]
     return items
+
+
+def _enqueue_entry(stash, store, config, client, site, key, selected, reviewed,
+                   organized=False, exclude=None, watch=False):
+    """Create one queue entry from a reviewed import. Returns (entry_id, file count)."""
+    if site == "nudostar":
+        info = nudostar.fetch_model(client, key)
+        if not info["count"]:
+            info["count"] = nudostar.probe_count(client, key, 1)
+        w = store.watch_get("nudostar", info["slug"])
+        info["folder"] = (w or {}).get("folder") or info["slug"]
+    else:
+        info = erome.fetch_album(client, key)
+    items = _items_for(config, site, info, selected)
+    if not items:
+        raise ValueError("Keine Dateien ausgewählt.")
+    reviewed = dict(reviewed)
+    studio = reviewed.get("studio")
+    if studio and studio.get("per_album"):
+        # "uploader per album" (multi-album import): each album gets its own uploader
+        reviewed["studio"] = None
+        if studio.get("action") != "skip" and info.get("user"):
+            st = importer._status(stash, store, "studio", info["user"])
+            reviewed["studio"] = None if st["action"] == "skip" else st  # skip = "always ignore"
+    importer.remember_mappings(store, reviewed)
+    payload = importer.build_payload(config, site, info, items, reviewed,
+                                     organized=organized, exclude=exclude)
+    # unique queue key per manual import (several partial imports of one model/album)
+    source = "%s#manual-%d" % (payload["source_url"], int(time.time() * 1000))
+    entry_id = store.enqueue(site, source, payload["title"], payload)
+    if watch and site == "nudostar":
+        store.watch_upsert("nudostar", info["slug"], label=info["name"])
+    return entry_id, len(items)
 
 
 def handle(mode, args, stash, store, config, data_dir):
@@ -60,37 +93,40 @@ def handle(mode, args, stash, store, config, data_dir):
     if mode == "review":
         return importer.review(stash, store, config, args["draft"])
 
-    if mode == "search_entities":
-        return stash.search(args["kind"], args.get("q") or "")
+    if mode == "preview_many":
+        return importer.preview_albums(store, config, args.get("keys") or [])
 
     if mode == "enqueue":
         config.require()
-        client = config.client()
-        site = args["site"]
-        if site == "nudostar":
-            info = nudostar.fetch_model(client, args["key"])
-            if not info["count"]:
-                info["count"] = nudostar.probe_count(client, args["key"], 1)
-            w = store.watch_get("nudostar", info["slug"])
-            info["folder"] = (w or {}).get("folder") or info["slug"]
-        else:
-            info = erome.fetch_album(client, args["key"])
-        items = _items_for(config, site, info, args.get("selected"))
-        if not items:
-            raise ValueError("Keine Dateien ausgewählt.")
-        reviewed = args["reviewed"]
-        importer.remember_mappings(store, reviewed)
-        payload = importer.build_payload(config, site, info, items, reviewed,
-                                         organized=args.get("organized"),
-                                         exclude=args.get("exclude"))
-        # unique queue key per manual import (several partial imports of one model/album)
-        source = "%s#manual-%d" % (payload["source_url"], int(time.time() * 1000))
-        entry_id = store.enqueue(site, source, payload["title"], payload)
-        if args.get("watch") and site == "nudostar":
-            store.watch_upsert("nudostar", info["slug"], label=info["name"])
+        entry_id, files = _enqueue_entry(
+            stash, store, config, config.client(), args["site"], args["key"],
+            args.get("selected"), args["reviewed"], organized=args.get("organized"),
+            exclude=args.get("exclude"), watch=args.get("watch"))
         # process only this import, not everything else that may wait in the queue
         job = stash.run_task(importer.PROCESS_TASK, {"mode": "process", "ids": str(entry_id)})
-        return {"entry_id": entry_id, "job_id": job, "files": len(items)}
+        return {"entry_id": entry_id, "job_id": job, "files": files}
+
+    if mode == "enqueue_many":
+        # several erome albums reviewed together: one queue entry (= gallery) per album,
+        # one download task for all of them (so Stash scans once)
+        config.require()
+        client = config.client()
+        ids, files, errors = [], 0, []
+        for a in args.get("albums") or []:
+            try:
+                entry_id, n = _enqueue_entry(
+                    stash, store, config, client, args.get("site") or "erome", a["key"],
+                    a.get("selected"), a["reviewed"], organized=a.get("organized"),
+                    exclude=a.get("exclude"))
+                ids.append(str(entry_id))
+                files += n
+            except (ValueError, SiteError) as exc:
+                errors.append("%s: %s" % (a.get("key"), exc))
+                plog.warning("Album %s: %s" % (a.get("key"), exc))
+        if not ids:
+            raise ValueError("Nichts eingereiht. " + "; ".join(errors[:3]))
+        job = stash.run_task(importer.PROCESS_TASK, {"mode": "process", "ids": ",".join(ids)})
+        return {"entry_ids": ids, "job_id": job, "files": files, "errors": errors}
 
     if mode == "start_queue":
         ids = [str(r["id"]) for r in store.queue_entries(["pending", "downloading"], 10000)]

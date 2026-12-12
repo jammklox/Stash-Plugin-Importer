@@ -90,6 +90,9 @@
     exclude: {},          // item key -> {performers: {name: true}, tags: {name: true}}
     matrixPage: 0,
     drawer: false,
+    albumSel: {},         // multi-select in erome listings: album id -> album card data
+    albumOrder: [],       // selection order of album ids
+    lastListing: null,    // {input, page} of the last listing, for "back to list"
     busy: false,
     message: null,
     queue: null,
@@ -186,11 +189,13 @@
   }
 
   // ------------------------------------------------------------- browse
-  function openInput(value, page) {
+  function openInput(value, page, keepAlbums) {
     if (!value) return Promise.resolve();
+    if (!keepAlbums && !(S.lastListing && S.lastListing.input === value)) { S.albumSel = {}; S.albumOrder = []; }
     S.input = value; S.page = page || 1;
     return guarded(async function () {
       S.preview = await op({ mode: "preview", input: value, page: S.page });
+      if (S.preview.type === "listing") S.lastListing = { input: value, page: S.page };
       S.selected = {}; S.gridPage = 0; S.review = null; S.exclude = {}; S.filter = "all"; S.drawer = false;
       if (S.preview.items) {
         S.preview.items.forEach(function (i) { if (!i.imported) S.selected[i.key] = true; });
@@ -238,6 +243,35 @@
     renderGallery(body, p);
   }
 
+  function albumSelCount() { return S.albumOrder.length; }
+  function toggleAlbum(a, value) {
+    var on = value === undefined ? !S.albumSel[a.id] : !!value;
+    if (on && !S.albumSel[a.id]) { S.albumSel[a.id] = a; S.albumOrder.push(a.id); }
+    if (!on && S.albumSel[a.id]) { delete S.albumSel[a.id]; S.albumOrder = S.albumOrder.filter(function (x) { return x !== a.id; }); }
+  }
+  function refreshAlbumSelection() {
+    if (!root) return;
+    var n = albumSelCount();
+    root.querySelectorAll("[data-album-count]").forEach(function (el) { el.textContent = String(n); });
+    root.querySelectorAll(".ennu-card[data-album]").forEach(function (el) { el.classList.toggle("is-selected", !!S.albumSel[el.dataset.album]); });
+    root.querySelectorAll("[data-multi-btn]").forEach(function (el) { el.disabled = !n || S.busy; });
+  }
+
+  function openMulti() {
+    var ids = S.albumOrder.slice();
+    if (!ids.length) return;
+    guarded(async function () {
+      S.preview = await op({ mode: "preview_many", keys: ids });
+      S.selected = {}; S.gridPage = 0; S.review = null; S.exclude = {}; S.filter = "all"; S.drawer = false;
+      S.preview.items.forEach(function (i) { if (!i.imported) S.selected[i.key] = true; });
+      if (S.preview.failed && S.preview.failed.length) {
+        S.message = { kind: "warn", text: plural(S.preview.failed.length, "Album konnte", "Alben konnten") + " nicht geladen werden: " +
+          S.preview.failed.map(function (f) { return f.id; }).join(", ") };
+      }
+      window.scrollTo(0, 0);
+    });
+  }
+
   function renderListing(body, l) {
     var notImported = l.albums.filter(function (a) { return !a.imported; });
     var kind = l.type === "user" ? "erome User" : l.type === "search" ? "erome Suche" : "erome Explore";
@@ -259,13 +293,41 @@
                 S.message = { kind: "ok", text: "User " + l.label + " in meine Liste aufgenommen." };
               });
             } }, "★ In meine Liste")) : null)));
-    body.appendChild(pager(l.page, l.has_more, function (n) { openInput(S.input, n); }));
-    if (!l.albums.length) { body.appendChild(emptyState("∅", "Keine Alben gefunden", "Die Seite ist leer oder hat ihr Layout geändert.")); return; }
+    if (!l.albums.length) {
+      body.appendChild(pager(l.page, l.has_more, function (n) { openInput(S.input, n, true); }));
+      body.appendChild(emptyState("∅", "Keine Alben gefunden", "Die Seite ist leer oder hat ihr Layout geändert."));
+      return;
+    }
+    function selectWhere(fn) {
+      l.albums.forEach(function (a) { toggleAlbum(a, fn(a)); });
+      refreshAlbumSelection();
+    }
+    body.appendChild(h("div", { class: "ennu-toolbar ennu-sticky" },
+      h("div", { class: "ennu-selection-count" },
+        h("span", { class: "ennu-selection-dot" }),
+        h("span", { "data-album-count": "1", text: String(albumSelCount()) }), " Alben ausgewählt",
+        h("small", { class: "ennu-muted", text: " (auch über mehrere Seiten)" })),
+      h("div", { class: "ennu-toolbar-group" },
+        h("span", { class: "ennu-toolbar-label", text: "Diese Seite:" }),
+        h("button", { class: "btn btn-sm btn-secondary", onclick: function () { selectWhere(function () { return true; }); } }, "Alle"),
+        h("button", { class: "btn btn-sm btn-secondary", onclick: function () { selectWhere(function (a) { return !a.imported; }); } }, "Nur nicht importierte"),
+        h("button", { class: "btn btn-sm btn-secondary", onclick: function () { selectWhere(function () { return false; }); } }, "Keine"),
+        h("button", { class: "btn btn-sm btn-secondary", title: "Auswahl auf allen Seiten leeren", disabled: !albumSelCount(),
+          onclick: function () { S.albumSel = {}; S.albumOrder = []; render(); } }, "Auswahl leeren")),
+      h("div", { class: "ennu-toolbar-actions" },
+        h("button", { class: "btn btn-primary", "data-multi-btn": "1", disabled: !albumSelCount() || S.busy, onclick: openMulti },
+          "Weiter: Dateien auswählen ›"))));
+    body.appendChild(h("div", { class: "ennu-filters" },
+      h("span", { class: "ennu-filter-hint ennu-filter-hint-left", text: "✓ oben rechts = für Mehrfachauswahl markieren · Klick auf das Bild = nur dieses Album öffnen" })));
+    body.appendChild(pager(l.page, l.has_more, function (n) { openInput(S.input, n, true); }));
     body.appendChild(h("div", { class: "ennu-grid ennu-album-grid" }, l.albums.map(function (a) {
-      return h("div", { class: "ennu-card" + (a.imported ? " is-imported" : ""), onclick: function () { openInput(a.url); } },
+      return h("div", { class: "ennu-card" + (a.imported ? " is-imported" : "") + (S.albumSel[a.id] ? " is-selected" : ""),
+        dataset: { album: a.id }, onclick: function () { openInput(a.url, 1, true); } },
         h("div", { class: "ennu-image-wrap" },
           a.thumb ? h("img", { src: a.thumb, loading: "lazy", referrerpolicy: "no-referrer", alt: "" }) : h("div", { class: "ennu-no-image", text: "kein Vorschaubild" }),
           a.imported ? h("span", { class: "ennu-status-badge ennu-ok", text: "✓ importiert" }) : null,
+          h("button", { class: "ennu-check ennu-card-check", title: "für Mehrfachauswahl markieren",
+            onclick: function (ev) { ev.stopPropagation(); toggleAlbum(a); refreshAlbumSelection(); } }, "✓"),
           h("span", { class: "ennu-card-counts" },
             a.images ? h("span", { text: "🖼 " + a.images }) : null,
             a.videos ? h("span", { text: "🎬 " + a.videos }) : null)),
@@ -273,7 +335,7 @@
           h("div", { class: "ennu-card-title", title: a.title, text: a.title }),
           a.user ? h("div", { class: "ennu-card-meta", text: "@" + a.user }) : null));
     })));
-    body.appendChild(pager(l.page, l.has_more, function (n) { openInput(S.input, n); }));
+    body.appendChild(pager(l.page, l.has_more, function (n) { openInput(S.input, n, true); }));
   }
 
   function pager(page, hasMore, go) {
@@ -311,6 +373,22 @@
             m.aliases.length ? h("span", { class: "ennu-chip", text: "Aliase: " + m.aliases.join(", ") }) : null)),
         h("div", { class: "ennu-scene-actions" },
           p.watch ? h("span", { class: "ennu-badge ennu-ok", text: "★ in meiner Liste" }) : null));
+    } else if (p.type === "multi") {
+      var nImg = items.filter(function (i) { return i.kind === "image"; }).length;
+      head = h("div", { class: "ennu-scene-header" },
+        h("div", null,
+          h("div", { class: "ennu-eyebrow", text: "Mehrere erome-Alben" }),
+          h("h2", { text: plural(p.albums.length, "Album", "Alben") }),
+          h("div", { class: "ennu-facts" },
+            h("span", { class: "ennu-chip", text: nImg + " Bilder" }),
+            h("span", { class: "ennu-chip", text: (items.length - nImg) + " Videos" }),
+            h("span", { class: "ennu-chip ennu-chip-accent", text: (items.length - p.imported) + " neu" }),
+            h("span", { class: "ennu-chip", text: p.imported + " bereits importiert" })),
+          h("div", { class: "ennu-chip-row" }, p.albums.map(function (x) {
+            return h("a", { class: "ennu-chip ennu-chip-button", href: x.album.page_url, target: "_blank", rel: "noreferrer",
+              title: x.album.title, text: x.album.title.slice(0, 40) + (x.album.title.length > 40 ? "…" : "") + (x.album.user ? " · @" + x.album.user : "") });
+          }))),
+        h("div", { class: "ennu-scene-actions" }, backToListButton()));
     } else {
       var a = p.album;
       head = h("div", { class: "ennu-scene-header" },
@@ -326,7 +404,8 @@
             h("span", { class: "ennu-chip", text: p.imported + " bereits importiert" })),
           a.tags.length ? h("div", { class: "ennu-chip-row" }, a.tags.map(function (t) {
             return h("span", { class: "ennu-chip ennu-chip-tag", text: "#" + t });
-          })) : null));
+          })) : null),
+        h("div", { class: "ennu-scene-actions" }, backToListButton()));
     }
     body.appendChild(head);
     if (!items.length) {
@@ -370,7 +449,24 @@
     var slice = visible.slice(S.gridPage * GRID_PAGE, (S.gridPage + 1) * GRID_PAGE);
     if (!slice.length) { body.appendChild(emptyState("∅", "Nichts in diesem Filter", null)); return; }
     var clickTimer = null;
+    var lastAlbum = null;
+    var albumInfo = {};
+    (p.albums || []).forEach(function (x) { albumInfo[x.album.id] = x.album; });
+    function groupHead(albumId) {
+      var al = albumInfo[albumId] || { title: albumId };
+      var own = items.filter(function (i) { return i.album_id === albumId; });
+      return h("div", { class: "ennu-group-head" },
+        h("div", null,
+          h("strong", { text: al.title }),
+          h("small", { text: (al.user ? "@" + al.user + " · " : "") + plural(own.length, "Datei", "Dateien") + (al.date ? " · " + al.date : "") })),
+        h("div", { class: "ennu-toolbar-group" },
+          h("button", { class: "btn btn-sm btn-secondary", onclick: function () { own.forEach(function (i) { S.selected[i.key] = true; }); refreshSelection(); } }, "Alle"),
+          h("button", { class: "btn btn-sm btn-secondary", onclick: function () { own.forEach(function (i) { if (!i.imported) S.selected[i.key] = true; else delete S.selected[i.key]; }); refreshSelection(); } }, "Nur neue"),
+          h("button", { class: "btn btn-sm btn-secondary", onclick: function () { own.forEach(function (i) { delete S.selected[i.key]; }); refreshSelection(); } }, "Keine")));
+    }
     body.appendChild(h("div", { class: "ennu-grid ennu-media-grid" }, slice.map(function (i) {
+      var head = null;
+      if (p.type === "multi" && i.album_id !== lastAlbum) { lastAlbum = i.album_id; head = groupHead(i.album_id); }
       var card = h("div", {
         class: "ennu-media" + (S.selected[i.key] ? " is-selected" : "") + (i.imported ? " is-imported" : ""),
         dataset: { key: i.key },
@@ -386,7 +482,7 @@
         i.imported ? h("span", { class: "ennu-status-badge ennu-ok", text: "✓ importiert" }) : null,
         h("span", { class: "ennu-check", "aria-hidden": "true", text: "✓" }),
         h("button", { class: "ennu-zoom", title: "Groß ansehen", onclick: function (ev) { ev.stopPropagation(); openGallerySpotlight(i.key); } }, "⛶"));
-      return card;
+      return head ? [head, card] : card;
     })));
     if (pages > 1) {
       var nav = h("div", { class: "ennu-pagination ennu-pages" });
@@ -398,6 +494,12 @@
       }
       body.appendChild(nav);
     }
+  }
+
+  function backToListButton() {
+    if (!S.lastListing) return null;
+    return h("button", { class: "btn btn-secondary", onclick: function () { openInput(S.lastListing.input, S.lastListing.page, true); } },
+      "‹ Zurück zur Liste" + (albumSelCount() ? " (" + albumSelCount() + " markiert)" : ""));
   }
 
   function toggleSelect(key, value) {
@@ -596,7 +698,7 @@
     }
     spEl(".ennu-sp-counter").textContent = (SP.index + 1) + " / " + SP.items.length;
     var p = S.preview || {};
-    var title = p.type === "model" ? p.model.name : p.album ? p.album.title : "";
+    var title = item.album_title || (p.type === "model" ? p.model.name : p.album ? p.album.title : "");
     spEl(".ennu-sp-title").textContent = (title ? title + " · " : "") + (item.kind === "video" ? "Video" : "Bild") + " #" + item.num;
     var meta = clear(spEl(".ennu-sp-meta"));
     append(meta, [
@@ -767,20 +869,259 @@
     ["final", "Prüfen", "Zusammenfassung und Import"]
   ];
 
+  // Merge the drafts of several albums. Every performer/tag remembers which albums it
+  // came from, so it is pre-unticked for files of the other albums (step "Pro Datei").
+  function multiDraft() {
+    var p = S.preview;
+    var used = {};
+    selectedItems().forEach(function (i) { used[i.album_id] = true; });
+    var albums = p.albums.filter(function (x) { return used[x.album.id]; });
+    var sources = { performers: {}, tags: {} };
+    var lists = { performers: [], tags: [] };
+    albums.forEach(function (x) {
+      ["performers", "tags"].forEach(function (kind) {
+        (x.draft[kind] || []).forEach(function (e) {
+          var k = e.name.toLowerCase();
+          if (!sources[kind][k]) { sources[kind][k] = []; lists[kind].push(e); }
+          sources[kind][k].push(x.album.id);
+        });
+      });
+    });
+    var users = [];
+    albums.forEach(function (x) { var u = x.draft.studio && x.draft.studio.name; if (u && users.indexOf(u) < 0) users.push(u); });
+    return {
+      draft: { site: "erome", title: "", urls: [], date: null, details: "", performers: lists.performers,
+        tags: lists.tags, studio: users.length === 1 ? { name: users[0] } : null },
+      albums: albums, sources: sources, users: users
+    };
+  }
+
   function startReview() {
     guarded(async function () {
-      var reviewed = await op({ mode: "review", draft: S.preview.draft });
+      var p = S.preview;
+      var multi = p.type === "multi" ? multiDraft() : null;
+      var reviewed = await op({ mode: "review", draft: multi ? multi.draft : p.draft });
       reviewed.organized = false;
-      reviewed.watch = S.preview.type === "model" && !S.preview.watch;
+      reviewed.watch = p.type === "model" && !p.watch;
       // studio and the site's tags are only suggestions: nothing is applied until "Übernehmen"
       if (reviewed.studio) markSuggested(reviewed.studio);
       reviewed.tags.forEach(function (t) { if (!t.marker) markSuggested(t); });
+      if (multi) {
+        reviewed.multi = true;
+        reviewed.albums = multi.albums.map(function (x) {
+          return { id: x.album.id, title: x.album.title, date: x.album.date || null, details: x.album.description || "",
+            user: x.album.user || "", url: x.album.page_url };
+        });
+        if (multi.users.length > 1) {
+          reviewed.studio = { name: "Uploader je Album", per_album: true, users: multi.users, status: "missing" };
+          markSuggested(reviewed.studio);
+        }
+        var sel = selectedItems();
+        [["performers", reviewed.performers], ["tags", reviewed.tags]].forEach(function (pair) {
+          pair[1].forEach(function (e) {
+            var src = multi.sources[pair[0]][e.name.toLowerCase()];
+            if (!src || e.marker) return;
+            e.sources = src;
+            if (src.length >= reviewed.albums.length) return;
+            sel.forEach(function (i) { if (src.indexOf(i.album_id) < 0) setExcluded(i.key, { kind: pair[0], name: e.name }, true); });
+          });
+        });
+      }
       S.review = reviewed;
       S.step = 0;
       S.matrixPage = 0;
       S.drawer = false;
       window.scrollTo(0, 0);
     });
+  }
+
+  // ------------------------------------------------------- entity picker
+  // Autocomplete like Stash's own selects: recommendations when empty (recently used,
+  // most used in Stash), live name/alias matches while typing, "+ neu anlegen" at the end.
+  var SEARCH_CACHE = {};
+  var TOP_CACHE = {};
+  var KIND_ICON = { performer: "👤", tag: "#", studio: "🏢" };
+
+  function recentList(kind) {
+    try { return JSON.parse(localStorage.getItem("ennu-recent-" + kind) || "[]"); } catch (e) { return []; }
+  }
+  function rememberRecent(kind, x) {
+    if (!x || !x.name) return;
+    try {
+      var list = recentList(kind).filter(function (y) { return y.name.toLowerCase() !== x.name.toLowerCase(); });
+      list.unshift({ id: x.id || null, name: x.name, image: x.image || "" });
+      localStorage.setItem("ennu-recent-" + kind, JSON.stringify(list.slice(0, 20)));
+    } catch (e) { /* storage full or disabled */ }
+  }
+  // straight to Stash's GraphQL (like Stash's own selects): a plugin operation would start
+  // Python for every keystroke and feel sluggish
+  var PICK = {
+    performer: ["findPerformers", "performers", "id name disambiguation alias_list image_path scene_count image_count"],
+    tag: ["findTags", "tags", "id name aliases image_path scene_count image_count"],
+    studio: ["findStudios", "studios", "id name aliases image_path scene_count image_count"]
+  };
+  async function findEntities(kind, filter) {
+    var p = PICK[kind];
+    var data = await gql("query ENNUPick($f: FindFilterType) { " + p[0] + "(filter: $f) { " + p[1] + " { " + p[2] + " } } }", { f: filter });
+    return ((data[p[0]] || {})[p[1]] || []).map(function (x) {
+      return {
+        id: x.id, name: x.name, aliases: x.alias_list || x.aliases || [], disambiguation: x.disambiguation || "",
+        // Stash's placeholder picture is not worth showing in a dropdown
+        image: x.image_path && x.image_path.indexOf("default=true") < 0 ? x.image_path : "",
+        count: (x.scene_count || 0) + (x.image_count || 0)
+      };
+    });
+  }
+  async function searchEntities(kind, q) {
+    var key = kind + "\u0000" + q.toLowerCase();
+    if (!SEARCH_CACHE[key]) {
+      SEARCH_CACHE[key] = findEntities(kind, { q: q, per_page: 30, sort: "name" }).then(function (rows) {
+        var t = q.toLowerCase();
+        function rank(x) {
+          var names = [x.name].concat(x.aliases).map(function (n) { return n.toLowerCase(); });
+          return names.indexOf(t) >= 0 ? 0 : names.some(function (n) { return n.indexOf(t) === 0; }) ? 1 : 2;
+        }
+        return rows.sort(function (a, b) {
+          return rank(a) - rank(b) || b.count - a.count || a.name.localeCompare(b.name);
+        }).slice(0, 15);
+      }).catch(function (e) { delete SEARCH_CACHE[key]; throw e; });
+    }
+    return SEARCH_CACHE[key];
+  }
+  async function topEntities(kind) {
+    if (!TOP_CACHE[kind]) {
+      // most used = scenes + images; Stash sorts by one of them, so ask for both and merge
+      TOP_CACHE[kind] = Promise.all(["scenes_count", "images_count"].map(function (sort) {
+        return findEntities(kind, { per_page: 12, sort: sort, direction: "DESC" }).catch(function () { return []; });
+      })).then(function (lists) {
+        var merged = {};
+        lists.forEach(function (l) { l.forEach(function (x) { merged[x.id] = x; }); });
+        return Object.keys(merged).map(function (k) { return merged[k]; })
+          .filter(function (x) { return x.count > 0; })
+          .sort(function (a, b) { return b.count - a.count; }).slice(0, 12);
+      });
+    }
+    return TOP_CACHE[kind];
+  }
+  function highlight(text, q) {
+    var i = q ? text.toLowerCase().indexOf(q.toLowerCase()) : -1;
+    if (i < 0) return [text];
+    return [text.slice(0, i), h("mark", { text: text.slice(i, i + q.length) }), text.slice(i + q.length)];
+  }
+
+  function entityPicker(kind, opts) {
+    opts = opts || {};
+    var input = h("input", { class: "form-control form-control-sm ennu-picker-input", placeholder: opts.placeholder || "", autocomplete: "off", spellcheck: "false" });
+    var menu = h("div", { class: "ennu-picker-menu" });
+    var wrap = h("div", { class: "ennu-picker" + (opts.wide ? " ennu-picker-wide" : "") }, input, menu);
+    var options = [], active = 0, seq = 0, timer = null;
+
+    function taken(x) { return !x.create && opts.taken ? opts.taken(x) : false; }
+    function setActive(idx) {
+      active = idx;
+      menu.querySelectorAll(".ennu-picker-option").forEach(function (el, n) { el.classList.toggle("is-active", n === idx); });
+      var el = menu.querySelectorAll(".ennu-picker-option")[idx];
+      if (el) el.scrollIntoView({ block: "nearest" });
+    }
+    function close() { menu.classList.remove("is-open"); }
+    function show(groups, q) {
+      clear(menu);
+      options = [];
+      groups.forEach(function (g) {
+        if (!g.items.length) return;
+        if (g.label) menu.appendChild(h("div", { class: "ennu-picker-group", text: g.label }));
+        g.items.forEach(function (x) {
+          var idx = options.length;
+          options.push(x);
+          var used = taken(x);
+          var alias = !x.create && q ? (x.aliases || []).filter(function (a) { return a.toLowerCase().indexOf(q.toLowerCase()) >= 0; })[0] : null;
+          menu.appendChild(h("div", {
+            class: "ennu-picker-option" + (used ? " is-used" : "") + (x.create ? " is-create" : ""),
+            onmousedown: function (ev) { ev.preventDefault(); pick(idx); },
+            onmouseenter: function () { setActive(idx); }
+          },
+            x.create ? h("span", { class: "ennu-picker-avatar ennu-picker-plus", text: "+" })
+              : x.image ? h("img", { class: "ennu-picker-avatar", src: x.image, alt: "", loading: "lazy" })
+              : h("span", { class: "ennu-picker-avatar", text: KIND_ICON[kind] }),
+            h("div", { class: "ennu-picker-text" },
+              x.create ? h("strong", null, "\u201e" + x.name + "\u201c neu anlegen")
+                : h("strong", null, highlight(x.name, q), x.disambiguation ? h("small", { text: " (" + x.disambiguation + ")" }) : null),
+              alias ? h("small", null, "auch: ", highlight(alias, q)) : null),
+            used ? h("small", { class: "ennu-picker-used", text: "✓ schon dabei" })
+              : x.count ? h("small", { class: "ennu-picker-count", title: "Szenen + Bilder in Stash", text: String(x.count) }) : null));
+        });
+      });
+      if (!options.length) menu.appendChild(h("div", { class: "ennu-picker-empty", text: q ? "nichts gefunden" : "noch keine Vorschläge" }));
+      // first selectable option is active
+      var first = options.findIndex(function (x) { return !taken(x); });
+      setActive(first < 0 ? 0 : first);
+      menu.classList.add("is-open");
+    }
+    async function refresh() {
+      var q = input.value.trim();
+      var my = ++seq;
+      if (!q) {
+        var recent = recentList(kind).slice(0, 8);
+        show([{ label: "Zuletzt verwendet", items: recent }], "");
+        var top = await topEntities(kind);
+        if (my !== seq || document.activeElement !== input) return;
+        var seen = {};
+        recent.forEach(function (x) { seen[x.name.toLowerCase()] = true; });
+        show([{ label: "Zuletzt verwendet", items: recent },
+              { label: "Häufig in Stash", items: top.filter(function (x) { return !seen[x.name.toLowerCase()]; }) }], "");
+        return;
+      }
+      if (!options.length || menu.querySelector(".ennu-picker-empty")) {
+        clear(menu);
+        options = [];
+        menu.appendChild(h("div", { class: "ennu-picker-empty", text: "suche …" }));
+      }
+      menu.classList.add("is-open");
+      var list;
+      try { list = await searchEntities(kind, q); } catch (e) { list = []; }
+      if (my !== seq) return;
+      var exact = list.some(function (x) {
+        return [x.name].concat(x.aliases || []).some(function (n) { return n.toLowerCase() === q.toLowerCase(); });
+      });
+      var groups = [{ label: list.length ? "In Stash" : "", items: list }];
+      if (opts.allowCreate !== false && !exact) groups.push({ label: "", items: [{ create: true, name: q }] });
+      show(groups, q);
+    }
+    function pick(idx) {
+      var x = options[idx];
+      if (!x || taken(x)) return;
+      input.value = "";
+      close();
+      var picked = x.create ? { name: x.name } : x;
+      if (!x.create) rememberRecent(kind, x);
+      opts.onPick(picked);
+    }
+    input.addEventListener("focus", refresh);
+    input.addEventListener("input", function () { clearTimeout(timer); timer = setTimeout(refresh, 180); });
+    input.addEventListener("blur", function () { setTimeout(close, 120); });
+    input.addEventListener("keydown", function (ev) {
+      var open = menu.classList.contains("is-open");
+      if (ev.key === "ArrowDown") { ev.preventDefault(); if (!open) refresh(); else setActive(Math.min(options.length - 1, active + 1)); }
+      else if (ev.key === "ArrowUp") { ev.preventDefault(); setActive(Math.max(0, active - 1)); }
+      else if (ev.key === "Enter") {
+        ev.preventDefault();
+        var q = input.value.trim();
+        // results of the current text may still be loading: wait for them
+        clearTimeout(timer);
+        if (q && (!options.length || !open)) { refresh().then(function () { pick(active); }); return; }
+        if (options.length) pick(active);
+      } else if (ev.key === "Escape") { close(); input.blur(); }
+    });
+    return wrap;
+  }
+
+  function sameEntity(e, x) {
+    var n = (x.name || "").toLowerCase();
+    return (x.id && e.id === x.id) || e.name.toLowerCase() === n || (e.target || "").toLowerCase() === n;
+  }
+  function entityFromPick(x) {
+    return x.id ? { name: x.name, id: x.id, target: x.name, action: "use", status: "exists", aliases: x.aliases || [] }
+      : { name: x.name, action: "create", status: "missing", aliases: [] };
   }
 
   var STATUS_LABEL = { exists: "vorhanden", mapped: "gemappt", missing: "neu", ignored: "ignoriert" };
@@ -791,57 +1132,57 @@
 
   function entityRow(kind, e, onRemove) {
     var row = h("div", { class: "ennu-entity-row" });
-    function draw() {
-      clear(row);
-      var target = e.action === "use" ? (e.target || e.name) : e.action === "create" ? e.name + " (wird angelegt)"
-        : isPending(e) ? "Vorschlag - wird nicht übernommen" : "wird ignoriert";
-      var actions = h("select", { class: "form-control form-control-sm ennu-select",
-        onchange: function () { e.action = actions.value; draw(); } },
-        e.id ? h("option", { value: "use", text: "Verwenden: " + (e.target || e.name) }) : null,
-        h("option", { value: "create", text: "Neu anlegen" }),
-        h("option", { value: "skip", text: "Ignorieren" }));
-      actions.value = e.action;
-      var search = h("input", { class: "form-control form-control-sm ennu-map-input", placeholder: "… oder in Stash suchen und mappen" });
-      var results = h("div", { class: "ennu-map-results" });
-      var timer = null;
-      search.addEventListener("input", function () {
-        clearTimeout(timer);
-        timer = setTimeout(async function () {
-          clear(results);
-          if (!search.value.trim()) return;
-          try {
-            var list = await op({ mode: "search_entities", kind: kind, q: search.value.trim() });
-            if (!list.length) results.appendChild(h("span", { class: "ennu-small", text: "nichts gefunden" }));
-            list.forEach(function (x) {
-              results.appendChild(h("button", { class: "ennu-chip ennu-chip-button", onclick: function () {
-                e.id = x.id; e.target = x.name; e.action = "use"; e.status = "mapped"; draw();
-              } }, x.name));
-            });
-          } catch (err) { results.textContent = err.message; }
-        }, 300);
-      });
-      row.className = "ennu-entity-row ennu-entity-" + e.action + (isPending(e) ? " ennu-entity-suggested" : "");
+    if (e.per_album) {
+      // multi-album import with different uploaders: one studio per album
+      var accepted = !isPending(e);
+      row.className = "ennu-entity-row" + (accepted ? "" : " ennu-entity-suggested");
       append(row, [
         h("div", { class: "ennu-entity-main" },
-          h("div", { class: "ennu-entity-name" },
-            h("strong", { text: e.name }),
-            e.marker ? h("small", { text: "Import-Markierung" }) : null),
-          h("span", { class: "ennu-badge ennu-st-" + e.status, text: STATUS_LABEL[e.status] || e.status }),
-          isPending(e) ? h("span", { class: "ennu-badge ennu-st-suggested", text: "Vorschlag" }) : null,
-          h("span", { class: "ennu-entity-target", text: "→ " + target })),
+          h("div", { class: "ennu-entity-name" }, h("strong", { text: "Uploader je Album" }),
+            h("small", { text: e.users.length + " verschiedene: " + e.users.slice(0, 6).join(", ") + (e.users.length > 6 ? " …" : "") })),
+          accepted ? null : h("span", { class: "ennu-badge ennu-st-suggested", text: "Vorschlag" }),
+          h("span", { class: "ennu-entity-target", text: accepted ? "→ jedes Album bekommt seinen Uploader als Studio" : "→ Vorschlag - wird nicht übernommen" })),
         h("div", { class: "ennu-entity-controls" },
-          isPending(e) ? h("button", { class: "btn btn-sm btn-primary", title: (e.id ? "vorhandenen Eintrag verwenden: " + (e.target || e.name) : "neu anlegen"),
-            onclick: function () { acceptSuggestion(e); render(); } }, "✓ Übernehmen") : null,
-          isPending(e) ? null : actions,
-          e.marker ? null : search,
-          e.action === "skip" && !e.marker && !isPending(e) ? h("label", { class: "ennu-small ennu-inline-check" },
-            h("input", { type: "checkbox", checked: e.remember_ignore, onchange: function (ev) { e.remember_ignore = ev.target.checked; } }),
-            " immer ignorieren") : null,
-          onRemove ? h("button", { class: "ennu-icon-button", title: "Entfernen", onclick: onRemove }, "×") : null),
-        results
+          accepted ? h("button", { class: "btn btn-sm btn-secondary", onclick: function () { markSuggested(e); render(); } }, "verwerfen")
+            : h("button", { class: "btn btn-sm btn-primary", onclick: function () { e.action = "create"; render(); } }, "✓ Übernehmen"),
+          onRemove ? h("button", { class: "ennu-icon-button", title: "Entfernen", onclick: onRemove }, "×") : null)
       ]);
+      return row;
     }
-    draw();
+    var target = e.action === "use" ? (e.target || e.name) : e.action === "create" ? e.name + " (wird angelegt)"
+      : isPending(e) ? "Vorschlag - wird nicht übernommen" : "wird ignoriert";
+    var actions = h("select", { class: "form-control form-control-sm ennu-select",
+      onchange: function () { e.action = actions.value; render(); } },
+      e.id ? h("option", { value: "use", text: "Verwenden: " + (e.target || e.name) }) : null,
+      h("option", { value: "create", text: "Neu anlegen" }),
+      h("option", { value: "skip", text: "Ignorieren" }));
+    actions.value = e.action;
+    var mapper = e.marker ? null : entityPicker(kind, {
+      placeholder: "… auf Stash-Eintrag mappen",
+      allowCreate: false,
+      onPick: function (x) { e.id = x.id; e.target = x.name; e.action = "use"; e.status = "mapped"; render(); }
+    });
+    var multi = S.review && S.review.multi && e.sources;
+    row.className = "ennu-entity-row ennu-entity-" + e.action + (isPending(e) ? " ennu-entity-suggested" : "");
+    append(row, [
+      h("div", { class: "ennu-entity-main" },
+        h("div", { class: "ennu-entity-name" },
+          h("strong", { text: e.name }),
+          e.marker ? h("small", { text: "Import-Markierung" }) : null,
+          multi ? h("small", { text: "aus " + e.sources.length + " von " + S.review.albums.length + " Alben" }) : null),
+        h("span", { class: "ennu-badge ennu-st-" + e.status, text: STATUS_LABEL[e.status] || e.status }),
+        isPending(e) ? h("span", { class: "ennu-badge ennu-st-suggested", text: "Vorschlag" }) : null,
+        h("span", { class: "ennu-entity-target", text: "→ " + target })),
+      h("div", { class: "ennu-entity-controls" },
+        isPending(e) ? h("button", { class: "btn btn-sm btn-primary", title: (e.id ? "vorhandenen Eintrag verwenden: " + (e.target || e.name) : "neu anlegen"),
+          onclick: function () { acceptSuggestion(e); render(); } }, "✓ Übernehmen") : null,
+        isPending(e) ? null : actions,
+        mapper,
+        e.action === "skip" && !e.marker && !isPending(e) ? h("label", { class: "ennu-small ennu-inline-check" },
+          h("input", { type: "checkbox", checked: e.remember_ignore, onchange: function (ev) { e.remember_ignore = ev.target.checked; } }),
+          " immer ignorieren") : null,
+        onRemove ? h("button", { class: "ennu-icon-button", title: "Entfernen", onclick: onRemove }, "×") : null)
+    ]);
     return row;
   }
 
@@ -852,7 +1193,7 @@
     body.appendChild(h("div", { class: "ennu-scene-header" },
       h("div", null,
         h("div", { class: "ennu-eyebrow", text: "Import prüfen" }),
-        h("h2", { text: r.title || "(ohne Titel)" }),
+        h("h2", { text: r.multi ? plural(r.albums.length, "Album", "Alben") + " - " + plural(r.albums.length, "Galerie", "Galerien") : (r.title || "(ohne Titel)") }),
         h("div", { class: "ennu-facts" },
           h("span", { class: "ennu-chip ennu-chip-accent", text: plural(items.length, "Datei", "Dateien") }),
           h("span", { class: "ennu-chip", text: images + " Bilder" }),
@@ -892,8 +1233,32 @@
     return h("div", { class: "ennu-section-heading" }, h("h3", { text: title }), copy ? h("p", { text: copy }) : null);
   }
 
+  function renderStepDetailsMulti(section, r, items) {
+    section.appendChild(stepHeading("Details", "Jedes Album wird eine eigene Galerie in Stash. Titel, Datum und Beschreibung kommen vom jeweiligen Album und lassen sich hier ändern."));
+    section.appendChild(h("div", { class: "ennu-field-row" },
+      h("label", { class: "ennu-option-card" },
+        h("input", { type: "checkbox", checked: r.organized, onchange: function (ev) { r.organized = ev.target.checked; } }),
+        h("div", null, h("strong", { text: "Als organisiert markieren" }), h("small", { text: "setzt 'organized' auf Galerien, Bilder und Szenen" })))));
+    section.appendChild(h("div", { class: "ennu-album-list" }, r.albums.map(function (a) {
+      var own = items.filter(function (i) { return i.album_id === a.id; });
+      var img = own.filter(function (i) { return i.kind === "image"; }).length;
+      return h("div", { class: "ennu-album-row" },
+        h("button", { class: "ennu-review-thumb ennu-album-thumb", title: "Dateien ansehen",
+          onclick: function () { openSpotlight({ mode: "select", items: own, index: 0, onClose: render }); } },
+          own[0] ? h("img", { src: own[0].thumb, loading: "lazy", referrerpolicy: "no-referrer", alt: "" }) : null),
+        h("div", { class: "ennu-album-fields" },
+          h("input", { class: "form-control", value: a.title, title: "Titel", oninput: function (ev) { a.title = ev.target.value; } }),
+          h("div", { class: "ennu-album-meta" },
+            h("input", { class: "form-control form-control-sm", type: "date", value: a.date || "", onchange: function (ev) { a.date = ev.target.value || null; } }),
+            a.user ? h("span", { class: "ennu-chip", text: "@" + a.user }) : null,
+            h("span", { class: "ennu-chip", text: img + " Bilder · " + (own.length - img) + " Videos" }),
+            h("a", { class: "ennu-ext", href: a.url, target: "_blank", rel: "noreferrer", text: "↗" }))));
+    })));
+  }
+
   function renderStepDetails(section, r, items) {
     var p = S.preview;
+    if (r.multi) return renderStepDetailsMulti(section, r, items);
     section.appendChild(stepHeading("Details", "Diese Angaben bekommen Galerie und Szenen in Stash."));
     var form = h("div", { class: "ennu-form" },
       h("label", { class: "ennu-field" }, h("span", { text: "Titel" }),
@@ -922,18 +1287,15 @@
   }
 
   function addEntityInput(kind, list, placeholder) {
-    var input = h("input", { class: "form-control form-control-sm ennu-add", placeholder: placeholder,
-      onkeydown: function (ev) {
-        if (ev.key !== "Enter" || !input.value.trim()) return;
-        var name = input.value.trim();
-        guarded(async function () {
-          var draft = { performers: [], tags: [] };
-          draft[kind] = [{ name: name }];
-          var rv = await op({ mode: "review", draft: draft });
-          list.push(rv[kind][0]);
-        });
-      } });
-    return input;
+    var single = kind === "performers" ? "performer" : "tag";
+    var picker = entityPicker(single, {
+      placeholder: placeholder,
+      wide: true,
+      taken: function (x) { return list.some(function (e) { return sameEntity(e, x); }); },
+      onPick: function (x) { list.push(entityFromPick(x)); render(); }
+    });
+    picker.classList.add("ennu-add");
+    return picker;
   }
 
   function renderStepMapping(section, r) {
@@ -944,16 +1306,24 @@
       perf.appendChild(entityRow("performer", e, function () { r.performers.splice(idx, 1); render(); }));
     });
     if (!r.performers.length) perf.appendChild(h("p", { class: "ennu-small ennu-muted", text: "Noch keine Performer." }));
-    perf.appendChild(addEntityInput("performers", r.performers, "Performer hinzufügen (Name, Enter)"));
+    perf.appendChild(addEntityInput("performers", r.performers, "Performer hinzufügen - tippen für Vorschläge aus Stash"));
     section.appendChild(perf);
 
     var studio = h("div", { class: "ennu-entity-section" },
       h("div", { class: "ennu-entity-section-head" }, h("h4", { text: "🏢 Studio" })));
     if (r.studio) studio.appendChild(entityRow("studio", r.studio, function () { r.studio = null; render(); }));
     else studio.appendChild(h("p", { class: "ennu-small ennu-muted", text: "Kein Studio." }));
-    if (r.studio && r.studio.suggested && r.studio.action !== "skip") {
+    if (r.studio && r.studio.suggested && !r.studio.per_album && r.studio.action !== "skip") {
       studio.appendChild(h("button", { class: "btn btn-sm btn-link", onclick: function () { markSuggested(r.studio); render(); } }, "doch nicht übernehmen"));
     }
+    var studioPicker = entityPicker("studio", {
+      placeholder: r.studio ? "… stattdessen ein anderes Studio wählen" : "Studio wählen - tippen für Vorschläge aus Stash",
+      wide: true,
+      taken: function (x) { return !!(r.studio && !r.studio.per_album && sameEntity(r.studio, x)); },
+      onPick: function (x) { r.studio = entityFromPick(x); render(); }
+    });
+    studioPicker.classList.add("ennu-add");
+    studio.appendChild(studioPicker);
     section.appendChild(studio);
 
     var tags = h("div", { class: "ennu-entity-section" },
@@ -966,7 +1336,7 @@
     r.tags.forEach(function (e, idx) {
       tags.appendChild(entityRow("tag", e, function () { r.tags.splice(idx, 1); render(); }));
     });
-    tags.appendChild(addEntityInput("tags", r.tags, "Tag hinzufügen (Name, Enter)"));
+    tags.appendChild(addEntityInput("tags", r.tags, "Tag hinzufügen - tippen für Vorschläge aus Stash"));
     section.appendChild(tags);
   }
 
@@ -1009,7 +1379,8 @@
           h("button", { class: "ennu-matrix-preview", title: "Groß ansehen und zuordnen",
             onclick: function () { openSpotlight({ mode: "classify", items: items, index: idx, onClose: render }); } },
             h("img", { src: i.thumb, loading: "lazy", referrerpolicy: "no-referrer", alt: "" }),
-            h("span", { text: kindIcon(i) + " #" + i.num }),
+            h("span", null, kindIcon(i) + " #" + i.num,
+              i.album_title ? h("small", { class: "ennu-matrix-album", title: i.album_title, text: i.album_title }) : null),
             h("b", { "aria-hidden": "true", text: "⛶" }))),
         cols.map(function (c) {
           var box = h("input", { type: "checkbox", checked: !isExcluded(i.key, c), onchange: function (ev) {
@@ -1042,9 +1413,11 @@
     var skipped = r.tags.filter(function (t) { return t.action === "skip"; }).length +
       r.performers.filter(function (t) { return t.action === "skip"; }).length;
     section.appendChild(h("div", { class: "ennu-summary-grid" },
-      card("Titel", r.title || "(ohne Titel)", r.date ? h("small", { text: r.date }) : null),
+      r.multi ? card("Galerien", plural(r.albums.length, "Album", "Alben"), h("small", { text: r.albums.map(function (a) { return a.title; }).join(" · ").slice(0, 160) }))
+        : card("Titel", r.title || "(ohne Titel)", r.date ? h("small", { text: r.date }) : null),
       card("Dateien", plural(items.length, "Datei", "Dateien"), h("small", { text: images + " Bilder · " + (items.length - images) + " Videos" })),
-      card("Studio", r.studio && r.studio.action !== "skip" ? (r.studio.action === "use" ? r.studio.target || r.studio.name : r.studio.name + " (neu)") : "-"),
+      card("Studio", !r.studio || r.studio.action === "skip" ? "-" : r.studio.per_album ? "Uploader je Album (" + r.studio.users.length + ")"
+        : r.studio.action === "use" ? r.studio.target || r.studio.name : r.studio.name + " (neu)"),
       card("Ziel", target || "-", r.organized ? h("small", { text: "wird als organisiert markiert" }) : null)));
     var list = h("div", { class: "ennu-final-list" });
     if (!cols.length) list.appendChild(h("p", { class: "ennu-small ennu-muted", text: "Keine Performer oder Tags." }));
@@ -1065,23 +1438,60 @@
       skipped ? h("p", { class: "ennu-small ennu-muted", text: plural(skipped, "Eintrag wird", "Einträge werden") + " ignoriert." }) : null));
   }
 
+  function rememberUsed(r) {
+    r.performers.forEach(function (e) { if (e.action !== "skip") rememberRecent("performer", { id: e.id, name: e.target || e.name }); });
+    r.tags.forEach(function (e) { if (e.action !== "skip" && !e.marker) rememberRecent("tag", { id: e.id, name: e.target || e.name }); });
+    if (r.studio && !r.studio.per_album && r.studio.action !== "skip") rememberRecent("studio", { id: r.studio.id, name: r.studio.target || r.studio.name });
+  }
+
+  // One entry per album: only the performers/tags that apply to at least one of its files
+  // (so album A's tags do not end up on album B's gallery) and only its own exclusions.
+  function multiPayload(r) {
+    var allEx = excludePayload();
+    return r.albums.map(function (a) {
+      var keys = selectedItems().filter(function (i) { return i.album_id === a.id; }).map(function (i) { return i.key; });
+      function applies(kind, e) {
+        if (e.action === "skip" || e.marker) return true;
+        return keys.some(function (k) { return !isExcluded(k, { kind: kind, name: e.name }); });
+      }
+      var ex = {};
+      keys.forEach(function (k) { if (allEx[k]) ex[k] = allEx[k]; });
+      return {
+        key: a.id, selected: keys, organized: r.organized, exclude: ex,
+        reviewed: { title: a.title, date: a.date, details: a.details, urls: [a.url],
+          performers: r.performers.filter(function (e) { return applies("performers", e); }),
+          studio: r.studio, tags: r.tags.filter(function (e) { return applies("tags", e); }) }
+      };
+    }).filter(function (x) { return x.selected.length; });
+  }
+
   function submitImport() {
     var p = S.preview;
     var r = S.review;
-    var key = p.type === "model" ? p.model.slug : p.album.id;
-    var selected = Object.keys(S.selected);
-    var all = selected.length === p.items.length;
-    var reviewed = { title: r.title, date: r.date, details: r.details, urls: r.urls,
-      performers: r.performers, studio: r.studio, tags: r.tags };
     guarded(async function () {
-      var res = await op({ mode: "enqueue", site: p.site, key: key, selected: all ? null : selected,
-        reviewed: reviewed, organized: r.organized, watch: !!r.watch, exclude: excludePayload() });
+      var res;
+      if (r.multi) {
+        res = await op({ mode: "enqueue_many", site: "erome", albums: multiPayload(r) });
+      } else {
+        var key = p.type === "model" ? p.model.slug : p.album.id;
+        var selected = Object.keys(S.selected);
+        var all = selected.length === p.items.length;
+        var reviewed = { title: r.title, date: r.date, details: r.details, urls: r.urls,
+          performers: r.performers, studio: r.studio, tags: r.tags };
+        res = await op({ mode: "enqueue", site: p.site, key: key, selected: all ? null : selected,
+          reviewed: reviewed, organized: r.organized, watch: !!r.watch, exclude: excludePayload() });
+      }
+      rememberUsed(r);
       S.review = null;
       S.preview = null;
       S.selected = {};
       S.exclude = {};
+      if (r.multi) { S.albumSel = {}; S.albumOrder = []; }
       S.tab = "queue";
-      S.message = { kind: "ok", text: res.files + " Datei(en) eingereiht. Download läuft als Stash-Task (Job " + res.job_id + "), danach Scan und Metadaten." };
+      S.message = { kind: (res.errors && res.errors.length) ? "warn" : "ok",
+        text: res.files + " Datei(en)" + (res.entry_ids ? " aus " + plural(res.entry_ids.length, "Album", "Alben") : "") +
+          " eingereiht. Download läuft als Stash-Task (Job " + res.job_id + "), danach Scan und Metadaten." +
+          (res.errors && res.errors.length ? " Nicht eingereiht: " + res.errors.join("; ") : "") };
       loadQueue();
       window.scrollTo(0, 0);
     });

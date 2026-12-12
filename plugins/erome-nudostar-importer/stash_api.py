@@ -121,16 +121,6 @@ class Stash:
                           {"id": entity_id})
         return data.get(q)
 
-    def search(self, kind, text, limit=15):
-        plural = {"performer": "findPerformers", "tag": "findTags",
-                  "studio": "findStudios"}[kind]
-        key = {"performer": "performers", "tag": "tags", "studio": "studios"}[kind]
-        data = self.query("""
-            query ENNUSearch($f: FindFilterType) {
-              %s(filter: $f) { %s { id name } }
-            }""" % (plural, key), {"f": {"q": text, "per_page": limit, "sort": "name"}})
-        return (data.get(plural) or {}).get(key) or []
-
     def create_performer(self, name, aliases=None, urls=None):
         payload = {"name": name}
         aliases = [a for a in (aliases or []) if a and a.casefold() != name.casefold()]

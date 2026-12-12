@@ -25,7 +25,7 @@ Python stdlib only, `interface: raw`.
 ```
 UI (ui/importer.js, route /erome-nudostar)
   └─ runPluginOperation(mode=...)  ──► main.py handle(mode)       (synchronous, no job queue)
-        preview / review / enqueue / queue_* / watch_* / migrate_* / mappings_*
+        preview / preview_many / review / enqueue / enqueue_many / queue_* / watch_* / migrate_* / mappings_*
   └─ runPluginTask("Process import queue") ──► importer.process_queue
         download files → metadataScan → queue runPluginTask("Finalize imports")
   └─ "Finalize imports" ──► importer.finalize: match scanned files, set gallery/scene/
@@ -53,6 +53,18 @@ Tasks page: Check watchlist (count only), Download new watchlist content (option
 - The review wizard's step "Pro Datei" (and the spotlight in `classify` mode) lets the user untick performers/tags per file.
 - `enqueue` sends `exclude = {item_key: {"performers": [names], "tags": [names]}}`; `build_payload` keeps it (`clean_exclude`, only selected items).
 - `finalize_entry` resolves every name to a Stash id once and gives each image/scene "all minus its exclusions" (`file_ids`). The gallery always gets everything; studio and the marker tag are never excluded.
+
+### Several erome albums at once (0.4.0)
+
+- In an erome listing (user, search, explore) the ✓ on a card marks the album; the selection (`S.albumSel`, `S.albumOrder`) survives paging within the same listing. "Weiter: Dateien auswählen" calls `preview_many` (`importer.preview_albums`): it loads every album, tags each item with `album_id` / `album_title` and returns `type: "multi"` with one draft per album plus `failed` for albums that could not be loaded.
+- The gallery grid shows one group head per album (Alle / Nur neue / Keine). The review merges the drafts (`multiDraft`): entities remember their source albums, and files of other albums start excluded for album-specific tags/performers (shown as "aus n von m Alben").
+- With more than one uploader the studio becomes `{per_album: true}` ("Uploader je Album"): `main._enqueue_entry` resolves it per album to the uploader's studio. `remember_mappings` skips it.
+- Submit uses `enqueue_many`: one queue entry (= one gallery) per album, each with only the entities that apply to its files (`multiPayload`), and one "Process import queue" task for all of them.
+
+### Entity picker (0.4.0)
+
+- Every place to add or map a performer, studio or tag is an `entityPicker`: empty focus shows "Zuletzt verwendet" (localStorage `ennu-recent-<kind>`) and "Häufig in Stash" (top by scene + image count); typing searches names and aliases, ranks exact > prefix > usage, and offers "„x“ neu anlegen". Keys: ↑ ↓ Enter Esc.
+- The picker queries Stash's `/graphql` directly from the browser (`findEntities`), not through a plugin operation: that would start Python for each keystroke.
 
 ### Download progress (0.3.0)
 

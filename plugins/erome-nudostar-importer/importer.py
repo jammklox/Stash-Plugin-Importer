@@ -147,7 +147,7 @@ def remember_mappings(store, reviewed):
                           ("tag", reviewed.get("tags") or []),
                           ("studio", [reviewed["studio"]] if reviewed.get("studio") else [])):
         for e in entries:
-            if e.get("marker"):
+            if e.get("marker") or e.get("per_album"):
                 continue
             if e.get("action") == "skip" and e.get("remember_ignore"):
                 store.set_mapping(kind, e["name"], ignore=True)
@@ -207,6 +207,33 @@ def preview_url(stash, store, config, url_or_name, page=1):
     listing["watch"] = store.watch_get("erome", parsed["user"]) \
         if parsed["type"] == "user" else None
     return {"site": site, "type": "listing", "listing": listing}
+
+
+def preview_albums(store, config, keys, limit=60):
+    """Several erome albums at once (multi-select in a listing). Items get album_id /
+    album_title so the UI can group them; broken albums are reported, not fatal."""
+    client = config.client()
+    albums, items, failed = [], [], []
+    for key in list(dict.fromkeys(str(k) for k in keys))[:limit]:
+        try:
+            album = erome.fetch_album(client, key)
+        except SiteError as exc:
+            failed.append({"id": key, "error": str(exc)})
+            continue
+        imported = store.imported_keys(i["key"] for i in album["items"])
+        for item in album["items"]:
+            item["imported"] = item["key"] in imported
+            item["album_id"] = album["id"]
+            item["album_title"] = album["title"]
+            items.append(item)
+        info = {k: v for k, v in album.items() if k != "items"}
+        albums.append({"album": info, "imported": len(imported),
+                       "draft": erome.draft_metadata(album, config.uploader_as)})
+    if not albums:
+        raise ValueError("Keines der Alben konnte geladen werden. " +
+                         "; ".join(f["error"] for f in failed[:3]))
+    return {"site": "erome", "type": "multi", "albums": albums, "items": items,
+            "imported": sum(1 for i in items if i["imported"]), "failed": failed}
 
 
 # ==================================================================== queue
