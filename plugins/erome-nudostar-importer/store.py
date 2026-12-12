@@ -71,6 +71,9 @@ class Store:
         for col in ("total_count", "imported_count", "new_count"):
             if col not in cols:  # added in 0.2.0: results of the count-only check
                 self.db.execute("ALTER TABLE watchlist ADD COLUMN %s INTEGER" % col)
+        qcols = {r[1] for r in self.db.execute("PRAGMA table_info(queue)")}
+        if "progress" not in qcols:  # added in 0.3.0: live download progress (JSON)
+            self.db.execute("ALTER TABLE queue ADD COLUMN progress TEXT")
         self.db.commit()
 
     def close(self):
@@ -164,8 +167,15 @@ class Store:
         for r in self.db.execute(sql, params):
             row = dict(r)
             row["payload"] = json.loads(row["payload"] or "{}")
+            row["progress"] = json.loads(row.get("progress") or "null")
             rows.append(row)
         return rows
+
+    def set_progress(self, entry_id, progress):
+        """Live download progress for the UI; does not touch status/updated_at."""
+        self.db.execute("UPDATE queue SET progress=? WHERE id=?",
+                        (json.dumps(progress) if progress is not None else None, entry_id))
+        self.db.commit()
 
     def update_queue(self, entry_id, status, message=None, payload=None, scan_job=None):
         fields = ["status=?", "updated_at=?"]

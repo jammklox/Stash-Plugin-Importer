@@ -46,6 +46,19 @@ Tasks page: Check watchlist (count only), Download new watchlist content (option
 | `sites/base.py` | HTTP client (delay, retries) and `SiteError` |
 | `sites/erome.py`, `sites/nudostar.py` | HTML parsers. **These break first when a site changes its markup** |
 | `plog.py` | Stash log and progress protocol on stderr |
+| `ui/importer.js`, `ui/importer.css` | plain-JS UI in the look of stash-ppics: card grid, spotlight viewer (`openSpotlight`, modes `select` / `classify`), selection drawer, 4-step review wizard, progress cards |
+
+### Per-file metadata (0.3.0)
+
+- The review wizard's step "Pro Datei" (and the spotlight in `classify` mode) lets the user untick performers/tags per file.
+- `enqueue` sends `exclude = {item_key: {"performers": [names], "tags": [names]}}`; `build_payload` keeps it (`clean_exclude`, only selected items).
+- `finalize_entry` resolves every name to a Stash id once and gives each image/scene "all minus its exclusions" (`file_ids`). The gallery always gets everything; studio and the marker tag are never excluded.
+
+### Download progress (0.3.0)
+
+- `HttpClient.download(progress=cb)` reports bytes per 256 KB chunk. `importer._Progress` writes JSON into `queue.progress` (column added by `Store` on start) every ~1.5 s and logs 25 % steps for files ≥ 20 MB.
+- The UI polls `queue_list` every 2.5 s while something is active and shows file, MB, speed, ETA and the step (waiting → download → scan & metadata → done).
+- In the browser, erome/NudoStar thumbnails and full-size images load with `referrerpolicy="no-referrer"`. erome **videos return 403 without erome's own Referer**, so the spotlight only shows the poster plus a link.
 
 ### Debugging
 

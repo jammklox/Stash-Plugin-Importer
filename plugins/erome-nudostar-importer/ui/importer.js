@@ -1,4 +1,6 @@
-/* Erome & NudoStar Importer - Stash UI (plain JS, no build step). */
+/* Erome & NudoStar Importer - Stash UI (plain JS, no build step).
+ * Look and flow modelled on the stash-ppics importer: card grid, spotlight viewer,
+ * selection drawer, review wizard with per-file metadata assignment, progress card. */
 (function () {
   "use strict";
 
@@ -6,6 +8,9 @@
   // Not under /plugin/... - that prefix is served by Stash's plugin asset handler (404 on reload).
   var ROUTE = "/erome-nudostar";
   var NAV_LABEL = "Erome / NudoStar";
+  var GRID_PAGE = 120;     // media cards per page in the selection grid
+  var MATRIX_PAGE = 40;    // rows per page in the per-file assignment table
+  var THUMB_WINDOW = 40;   // thumbnails left/right of the current one in the spotlight strip
 
   // ------------------------------------------------------------ helpers
   function h(tag, attrs) {
@@ -20,6 +25,7 @@
       else if (k.indexOf("on") === 0 && typeof v === "function") el.addEventListener(k.slice(2), v);
       else if (k === "value") el.value = v;
       else if (k === "checked") el.checked = !!v;
+      else if (k === "dataset") Object.keys(v).forEach(function (d) { el.dataset[d] = v[d]; });
       else el.setAttribute(k, v === true ? "" : v);
     });
     for (var i = 2; i < arguments.length; i++) append(el, arguments[i]);
@@ -33,6 +39,19 @@
   }
   function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); return el; }
   function fmtTime(ts) { return ts ? new Date(ts * 1000).toLocaleString() : "-"; }
+  function pad(n) { return (n < 10 ? "0" : "") + n; }
+  function fmtBytes(n) {
+    if (n === null || n === undefined) return "?";
+    if (n < 1048576) return Math.max(0, Math.round(n / 1024)) + " KB";
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + " MB";
+    return (n / 1073741824).toFixed(2) + " GB";
+  }
+  function fmtDuration(s) {
+    s = Math.max(0, Math.round(s || 0));
+    var hh = Math.floor(s / 3600), mm = Math.floor((s % 3600) / 60), ss = s % 60;
+    return (hh ? hh + ":" + pad(mm) : String(mm)) + ":" + pad(ss);
+  }
+  function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
 
   async function gql(query, variables) {
     var res = await fetch("/graphql", {
@@ -56,14 +75,6 @@
     return out;
   }
 
-  async function jobStatus(id) {
-    try {
-      var d = await gql("query ENNUJob($i: FindJobInput!) { findJob(input: $i) { id status progress description error } }",
-        { i: { id: id } });
-      return d.findJob;
-    } catch (e) { return null; }
-  }
-
   // ------------------------------------------------------------- state
   var S = {
     tab: "browse",
@@ -73,9 +84,15 @@
     preview: null,
     selected: {},
     gridPage: 0,
+    filter: "all",        // all | new | image | video | selected
     review: null,
+    step: 0,
+    exclude: {},          // item key -> {performers: {name: true}, tags: {name: true}}
+    matrixPage: 0,
+    drawer: false,
     busy: false,
     message: null,
+    queue: null,
     queueTimer: null
   };
   var root = null;
@@ -89,35 +106,69 @@
     S.busy = false; render();
   }
 
+  function selCount() { return Object.keys(S.selected).length; }
+  function selectedItems() {
+    var p = S.preview;
+    if (!p || !p.items) return [];
+    return p.items.filter(function (i) { return S.selected[i.key]; });
+  }
+  function kindIcon(i) { return i.kind === "video" ? "🎬" : "🖼"; }
+
   // ------------------------------------------------------------- render
+  var TABS = [["browse", "Durchsuchen & Importieren", "⌕"], ["queue", "Warteschlange", "⇣"],
+              ["watch", "Meine Liste", "★"], ["migrate", "Migration & Einstellungen", "⚙"]];
+
   function render() {
     if (!root) return;
+    var scrollY = window.scrollY;
     clear(root);
-    var tabs = [["browse", "Durchsuchen & Importieren"], ["queue", "Warteschlange"],
-                ["watch", "Meine Liste"], ["migrate", "Migration & Einstellungen"]];
-    root.appendChild(h("div", { class: "ennu-header" },
-      h("h2", { text: "Erome & NudoStar Importer" }),
-      h("div", { class: "ennu-tabs" }, tabs.map(function (t) {
-        return h("button", {
-          class: "btn " + (S.tab === t[0] ? "btn-primary" : "btn-secondary"),
-          onclick: function () { S.tab = t[0]; S.message = null; onTab(); render(); }
-        }, t[1]);
-      }))));
+    root.appendChild(renderHero());
     if (S.env && S.env.problems && S.env.problems.length) {
       root.appendChild(h("div", { class: "ennu-alert ennu-alert-warn" },
         h("b", { text: "Einrichtung nötig: " }), S.env.problems.join(" "),
         " (Einstellungen → Plugins → Erome & NudoStar Importer)"));
     }
     if (S.message) {
-      root.appendChild(h("div", { class: "ennu-alert ennu-alert-" + S.message.kind }, S.message.text));
+      root.appendChild(h("div", { class: "ennu-alert ennu-alert-" + S.message.kind },
+        h("span", { text: S.message.text }),
+        h("button", { class: "ennu-alert-close", title: "Schließen", onclick: function () { setMessage(null); } }, "×")));
     }
-    if (S.busy) root.appendChild(h("div", { class: "ennu-busy" }, "Lädt …"));
-    var body = h("div", { class: "ennu-body" });
+    if (S.busy) {
+      root.appendChild(h("div", { class: "ennu-busy" }, h("span", { class: "ennu-spinner" }), "Lädt …"));
+    }
+    var body = h("div", { class: "ennu-body ennu-view-enter" });
     root.appendChild(body);
     if (S.tab === "browse") renderBrowse(body);
     else if (S.tab === "queue") renderQueue(body);
     else if (S.tab === "watch") renderWatch(body);
     else renderMigrate(body);
+    if (S.drawer) root.appendChild(renderDrawer());
+    window.scrollTo(0, scrollY);
+  }
+
+  function renderHero() {
+    var active = (S.queue || []).filter(function (q) { return q.status !== "done" && q.status !== "failed"; }).length;
+    return h("div", { class: "ennu-hero-wrap" },
+      h("div", { class: "ennu-hero" },
+        h("div", null,
+          h("div", { class: "ennu-eyebrow", text: "Stash Importer" + (S.env ? " · v" + S.env.version : "") }),
+          h("h2", { text: "Erome & NudoStar" }),
+          h("div", { class: "ennu-hero-subtitle",
+            text: "Alben und Models durchsuchen, Bilder groß ansehen, auswählen, Performer und Tags pro Datei zuordnen und in voller Qualität importieren." })),
+        h("div", { class: "ennu-hero-side" },
+          active ? h("button", { class: "ennu-hero-badge ennu-hero-badge-live",
+            onclick: function () { switchTab("queue"); } }, h("span", { class: "ennu-live-dot" }), plural(active, "Import läuft", "Importe laufen")) : null,
+          S.env ? h("span", { class: "ennu-hero-badge", text: S.env.history + " Dateien importiert" }) : null)),
+      h("nav", { class: "ennu-tabs" }, TABS.map(function (t) {
+        return h("button", { class: "ennu-tab" + (S.tab === t[0] ? " is-active" : ""),
+          onclick: function () { switchTab(t[0]); } },
+          h("span", { class: "ennu-tab-icon", text: t[2] }), t[1]);
+      })));
+  }
+
+  function switchTab(tab) {
+    S.tab = tab; S.message = null; S.drawer = false;
+    onTab(); render(); window.scrollTo(0, 0);
   }
 
   function onTab() {
@@ -126,38 +177,61 @@
     if (S.tab === "migrate") loadMappings();
   }
 
+  function emptyState(icon, title, text, extra) {
+    return h("div", { class: "ennu-empty" },
+      h("div", { class: "ennu-empty-icon", text: icon }),
+      h("h3", { text: title }),
+      text ? h("p", { text: text }) : null,
+      extra || null);
+  }
+
   // ------------------------------------------------------------- browse
   function openInput(value, page) {
+    if (!value) return Promise.resolve();
     S.input = value; S.page = page || 1;
     return guarded(async function () {
       S.preview = await op({ mode: "preview", input: value, page: S.page });
-      S.selected = {}; S.gridPage = 0; S.review = null;
+      S.selected = {}; S.gridPage = 0; S.review = null; S.exclude = {}; S.filter = "all"; S.drawer = false;
       if (S.preview.items) {
         S.preview.items.forEach(function (i) { if (!i.imported) S.selected[i.key] = true; });
       }
+      window.scrollTo(0, 0);
     });
   }
 
-  function renderBrowse(body) {
+  function renderSearch(body) {
     var input = h("input", {
-      class: "form-control ennu-input", type: "text", value: S.input,
-      placeholder: "erome-Album/-User/-Suche-URL, NudoStar-Model-URL oder Model-Name",
+      class: "ennu-search-input", type: "text", value: S.input,
+      placeholder: "erome-Album, -User oder -Suche (URL), NudoStar-Model-URL oder einfach ein Model-Name",
       onkeydown: function (e) { if (e.key === "Enter") openInput(input.value.trim()); }
     });
-    body.appendChild(h("div", { class: "ennu-row" }, input,
-      h("button", { class: "btn btn-primary", onclick: function () { openInput(input.value.trim()); } }, "Öffnen"),
-      h("button", { class: "btn btn-secondary", title: "erome explore",
-        onclick: function () { openInput("https://www.erome.com/explore"); } }, "erome Explore")));
+    body.appendChild(h("div", { class: "ennu-search" },
+      h("div", { class: "ennu-search-shell" },
+        h("span", { class: "ennu-search-icon", text: "⌕" }), input,
+        h("button", { class: "btn btn-primary", disabled: S.busy, onclick: function () { openInput(input.value.trim()); } }, "Öffnen")),
+      h("div", { class: "ennu-search-chips" },
+        h("button", { class: "ennu-chip ennu-chip-button", onclick: function () { openInput("https://www.erome.com/explore"); } }, "erome Explore"),
+        h("button", { class: "ennu-chip ennu-chip-button", onclick: function () { openInput("https://www.erome.com/explore/new"); } }, "erome Neu"),
+        h("button", { class: "ennu-chip ennu-chip-button", onclick: function () { switchTab("watch"); } }, "★ Meine Liste"))));
+  }
+
+  function renderBrowse(body) {
     if (S.review) { renderReview(body); return; }
+    renderSearch(body);
     var p = S.preview;
     if (!p) {
-      body.appendChild(h("div", { class: "ennu-hint" },
-        h("p", { text: "Beispiele:" }),
-        h("ul", null,
-          h("li", { text: "https://www.erome.com/a/ALBUMID - ein Album (Bilder + Videos)" }),
-          h("li", { text: "https://www.erome.com/USERNAME - alle Alben eines Users" }),
-          h("li", { text: "https://www.erome.com/search?q=tag - erome-Suche" }),
-          h("li", { text: "https://nudostar.tv/models/SLUG/ oder einfach der Model-Name" }))));
+      var ex = [["Album", "https://www.erome.com/a/ALBUMID", "ein Album mit Bildern und Videos"],
+                ["User", "https://www.erome.com/USERNAME", "alle Alben eines Users"],
+                ["Suche", "https://www.erome.com/search?q=tag", "erome-Suche nach Stichwort"],
+                ["NudoStar", "https://nudostar.tv/models/SLUG/", "oder einfach den Model-Namen eingeben"]];
+      body.appendChild(emptyState("⌕", "Was möchtest du importieren?",
+        "Link oder Name oben eingeben. Danach Bilder ansehen und auswählen; heruntergeladen wird erst nach der Metadaten-Prüfung.",
+        h("div", { class: "ennu-example-grid" }, ex.map(function (e) {
+          return h("div", { class: "ennu-example" },
+            h("div", { class: "ennu-eyebrow", text: e[0] }),
+            h("code", { text: e[1] }),
+            h("small", { text: e[2] }));
+        }))));
       return;
     }
     if (p.type === "listing") return renderListing(body, p.listing);
@@ -166,85 +240,155 @@
 
   function renderListing(body, l) {
     var notImported = l.albums.filter(function (a) { return !a.imported; });
-    body.appendChild(h("div", { class: "ennu-row ennu-toolbar" },
-      h("b", { text: (l.type === "user" ? "User " : l.type === "search" ? "Suche " : "") + l.label + " - Seite " + l.page }),
-      h("button", { class: "btn btn-secondary btn-sm", disabled: l.page <= 1 || S.busy,
-        onclick: function () { openInput(S.input, l.page - 1); } }, "← Zurück"),
-      h("button", { class: "btn btn-secondary btn-sm", disabled: !l.has_more || S.busy,
-        onclick: function () { openInput(S.input, l.page + 1); } }, "Weiter →"),
-      l.type === "user" ? (l.watch
-        ? h("span", { class: "ennu-badge ennu-ok", text: "in meiner Liste" })
-        : h("button", { class: "btn btn-secondary btn-sm", onclick: function () {
-            guarded(async function () {
-              await op({ mode: "watch_add", site: "erome", key: l.label, onlyNew: false });
-              S.preview.listing.watch = { key: l.label };
-              setMessage("ok", "User " + l.label + " in meine Liste aufgenommen.");
-            });
-          } }, "User in meine Liste")) : null,
-      h("span", { class: "ennu-small", text: notImported.length + " von " + l.albums.length + " Alben noch nicht importiert - Album anklicken zum Auswählen" })));
-    body.appendChild(h("div", { class: "ennu-grid" }, l.albums.map(function (a) {
-      return h("div", { class: "ennu-card" + (a.imported ? " ennu-imported" : ""),
-        onclick: function () { openInput(a.url); } },
-        h("img", { src: a.thumb, loading: "lazy", referrerpolicy: "no-referrer" }),
-        h("div", { class: "ennu-card-title", text: a.title }),
-        h("div", { class: "ennu-card-meta" },
-          a.user ? "@" + a.user + " · " : "",
-          (a.images ? a.images + " 🖼 " : "") + (a.videos ? a.videos + " 🎬" : ""),
-          a.imported ? h("span", { class: "ennu-badge ennu-ok", text: "importiert" }) : null));
+    var kind = l.type === "user" ? "erome User" : l.type === "search" ? "erome Suche" : "erome Explore";
+    body.appendChild(h("div", { class: "ennu-scene-header" },
+      h("div", null,
+        h("div", { class: "ennu-eyebrow", text: kind }),
+        h("h2", { text: l.label }),
+        h("div", { class: "ennu-facts" },
+          h("span", { class: "ennu-chip", text: "Seite " + l.page }),
+          h("span", { class: "ennu-chip", text: plural(l.albums.length, "Album", "Alben") }),
+          h("span", { class: "ennu-chip ennu-chip-accent", text: notImported.length + " noch nicht importiert" }))),
+      h("div", { class: "ennu-scene-actions" },
+        l.type === "user" ? (l.watch
+          ? h("span", { class: "ennu-badge ennu-ok", text: "★ in meiner Liste" })
+          : h("button", { class: "btn btn-secondary", onclick: function () {
+              guarded(async function () {
+                await op({ mode: "watch_add", site: "erome", key: l.label, onlyNew: false });
+                S.preview.listing.watch = { key: l.label };
+                S.message = { kind: "ok", text: "User " + l.label + " in meine Liste aufgenommen." };
+              });
+            } }, "★ In meine Liste")) : null)));
+    body.appendChild(pager(l.page, l.has_more, function (n) { openInput(S.input, n); }));
+    if (!l.albums.length) { body.appendChild(emptyState("∅", "Keine Alben gefunden", "Die Seite ist leer oder hat ihr Layout geändert.")); return; }
+    body.appendChild(h("div", { class: "ennu-grid ennu-album-grid" }, l.albums.map(function (a) {
+      return h("div", { class: "ennu-card" + (a.imported ? " is-imported" : ""), onclick: function () { openInput(a.url); } },
+        h("div", { class: "ennu-image-wrap" },
+          a.thumb ? h("img", { src: a.thumb, loading: "lazy", referrerpolicy: "no-referrer", alt: "" }) : h("div", { class: "ennu-no-image", text: "kein Vorschaubild" }),
+          a.imported ? h("span", { class: "ennu-status-badge ennu-ok", text: "✓ importiert" }) : null,
+          h("span", { class: "ennu-card-counts" },
+            a.images ? h("span", { text: "🖼 " + a.images }) : null,
+            a.videos ? h("span", { text: "🎬 " + a.videos }) : null)),
+        h("div", { class: "ennu-card-body" },
+          h("div", { class: "ennu-card-title", title: a.title, text: a.title }),
+          a.user ? h("div", { class: "ennu-card-meta", text: "@" + a.user }) : null));
     })));
+    body.appendChild(pager(l.page, l.has_more, function (n) { openInput(S.input, n); }));
   }
 
-  var GRID_PAGE = 120;
+  function pager(page, hasMore, go) {
+    return h("div", { class: "ennu-pagination" },
+      h("button", { class: "btn btn-secondary", disabled: page <= 1 || S.busy, onclick: function () { go(page - 1); } }, "‹ Zurück"),
+      h("div", { class: "ennu-page-status", text: "Seite " + page }),
+      h("button", { class: "btn btn-secondary", disabled: !hasMore || S.busy, onclick: function () { go(page + 1); } }, "Weiter ›"));
+  }
+
+  var FILTERS = [["all", "Alle"], ["new", "Neue"], ["image", "Bilder"], ["video", "Videos"], ["selected", "Ausgewählte"]];
+
+  function filteredItems(items) {
+    return items.filter(function (i) {
+      if (S.filter === "new") return !i.imported;
+      if (S.filter === "image") return i.kind === "image";
+      if (S.filter === "video") return i.kind === "video";
+      if (S.filter === "selected") return !!S.selected[i.key];
+      return true;
+    });
+  }
 
   function renderGallery(body, p) {
     var items = p.items;
     var head;
     if (p.type === "model") {
       var m = p.model;
-      head = h("div", { class: "ennu-info" },
-        h("h3", null, m.name, " ", h("a", { href: m.page_url, target: "_blank", rel: "noreferrer", text: "↗" })),
-        m.aliases.length ? h("div", { text: "Aliase: " + m.aliases.join(", ") }) : null,
-        h("div", { text: m.count + " Bilder · " + p.imported + " bereits importiert" +
-          (p.watch ? " · in meiner Liste" : "") }));
+      head = h("div", { class: "ennu-scene-header" },
+        h("div", null,
+          h("div", { class: "ennu-eyebrow", text: "NudoStar Model" }),
+          h("h2", null, m.name, " ", h("a", { class: "ennu-ext", href: m.page_url, target: "_blank", rel: "noreferrer", title: "auf NudoStar öffnen", text: "↗" })),
+          h("div", { class: "ennu-facts" },
+            h("span", { class: "ennu-chip", text: m.count + " Bilder" }),
+            h("span", { class: "ennu-chip ennu-chip-accent", text: (m.count - p.imported) + " neu" }),
+            h("span", { class: "ennu-chip", text: p.imported + " bereits importiert" }),
+            m.aliases.length ? h("span", { class: "ennu-chip", text: "Aliase: " + m.aliases.join(", ") }) : null)),
+        h("div", { class: "ennu-scene-actions" },
+          p.watch ? h("span", { class: "ennu-badge ennu-ok", text: "★ in meiner Liste" }) : null));
     } else {
       var a = p.album;
-      head = h("div", { class: "ennu-info" },
-        h("h3", null, a.title, " ", h("a", { href: a.page_url, target: "_blank", rel: "noreferrer", text: "↗" })),
-        h("div", null, a.user ? h("a", { href: "#", onclick: function (e) { e.preventDefault(); openInput("https://www.erome.com/" + a.user); }, text: "@" + a.user }) : "",
-          " · " + a.images + " Bilder · " + a.videos + " Videos" + (a.date ? " · " + a.date : "") +
-          " · " + p.imported + " bereits importiert"),
-        a.tags.length ? h("div", { class: "ennu-tags" }, a.tags.map(function (t) { return h("span", { class: "ennu-tag", text: "#" + t }); })) : null);
+      head = h("div", { class: "ennu-scene-header" },
+        h("div", null,
+          h("div", { class: "ennu-eyebrow", text: "erome Album" }),
+          h("h2", null, a.title, " ", h("a", { class: "ennu-ext", href: a.page_url, target: "_blank", rel: "noreferrer", title: "auf erome öffnen", text: "↗" })),
+          h("div", { class: "ennu-facts" },
+            a.user ? h("button", { class: "ennu-chip ennu-chip-button ennu-chip-performer", title: "Alle Alben dieses Users",
+              onclick: function () { openInput("https://www.erome.com/" + a.user); } }, "@" + a.user) : null,
+            h("span", { class: "ennu-chip", text: a.images + " Bilder" }),
+            h("span", { class: "ennu-chip", text: a.videos + " Videos" }),
+            a.date ? h("span", { class: "ennu-chip", text: a.date }) : null,
+            h("span", { class: "ennu-chip", text: p.imported + " bereits importiert" })),
+          a.tags.length ? h("div", { class: "ennu-chip-row" }, a.tags.map(function (t) {
+            return h("span", { class: "ennu-chip ennu-chip-tag", text: "#" + t });
+          })) : null));
     }
     body.appendChild(head);
     if (!items.length) {
-      body.appendChild(h("div", { class: "ennu-alert ennu-alert-warn",
-        text: "Keine ladbaren Dateien gefunden - die Seite ist leer, privat/nur mit Login sichtbar oder hat ihr Layout geändert." }));
+      body.appendChild(emptyState("∅", "Keine ladbaren Dateien",
+        "Die Seite ist leer, privat/nur mit Login sichtbar oder hat ihr Layout geändert."));
       return;
     }
-    var count = Object.keys(S.selected).length;
-    function selectWhere(fn) { S.selected = {}; items.forEach(function (i) { if (fn(i)) S.selected[i.key] = true; }); render(); }
-    body.appendChild(h("div", { class: "ennu-row ennu-toolbar" },
-      h("b", { text: count + " ausgewählt" }),
-      h("button", { class: "btn btn-secondary btn-sm", onclick: function () { selectWhere(function () { return true; }); } }, "Alle"),
-      h("button", { class: "btn btn-secondary btn-sm", onclick: function () { selectWhere(function (i) { return !i.imported; }); } }, "Nur neue"),
-      h("button", { class: "btn btn-secondary btn-sm", onclick: function () { selectWhere(function () { return false; }); } }, "Keine"),
-      p.type === "album" && p.album.videos ? h("button", { class: "btn btn-secondary btn-sm",
-        onclick: function () { selectWhere(function (i) { return i.kind === "image" && !i.imported; }); } }, "Nur Bilder") : null,
-      h("button", { class: "btn btn-primary", disabled: !count || S.busy, onclick: startReview }, "Weiter: Metadaten prüfen →")));
 
-    var pages = Math.ceil(items.length / GRID_PAGE);
-    var slice = items.slice(S.gridPage * GRID_PAGE, (S.gridPage + 1) * GRID_PAGE);
-    body.appendChild(h("div", { class: "ennu-grid ennu-grid-media" }, slice.map(function (i) {
-      var sel = !!S.selected[i.key];
-      return h("div", { class: "ennu-media" + (sel ? " ennu-sel" : "") + (i.imported ? " ennu-imported" : ""),
-        onclick: function () { if (sel) delete S.selected[i.key]; else S.selected[i.key] = true; render(); } },
-        h("img", { src: i.thumb, loading: "lazy", referrerpolicy: "no-referrer" }),
+    function selectWhere(fn) {
+      S.selected = {};
+      items.forEach(function (i) { if (fn(i)) S.selected[i.key] = true; });
+      refreshSelection();
+    }
+    var hasVideos = items.some(function (i) { return i.kind === "video"; });
+    body.appendChild(h("div", { class: "ennu-toolbar ennu-sticky" },
+      h("div", { class: "ennu-selection-count" },
+        h("span", { class: "ennu-selection-dot" }),
+        h("span", { "data-sel-count": "1", text: String(selCount()) }), " von " + items.length + " ausgewählt"),
+      h("div", { class: "ennu-toolbar-group" },
+        h("span", { class: "ennu-toolbar-label", text: "Auswählen:" }),
+        h("button", { class: "btn btn-sm btn-secondary", onclick: function () { selectWhere(function () { return true; }); } }, "Alle"),
+        h("button", { class: "btn btn-sm btn-secondary", onclick: function () { selectWhere(function (i) { return !i.imported; }); } }, "Nur neue"),
+        hasVideos ? h("button", { class: "btn btn-sm btn-secondary", onclick: function () { selectWhere(function (i) { return i.kind === "image" && !i.imported; }); } }, "Nur neue Bilder") : null,
+        h("button", { class: "btn btn-sm btn-secondary", onclick: function () { selectWhere(function () { return false; }); } }, "Keine")),
+      h("div", { class: "ennu-toolbar-actions" },
+        h("button", { class: "btn btn-secondary", onclick: function () { S.drawer = true; render(); } },
+          "Auswahl ansehen", h("span", { class: "ennu-button-count", "data-sel-count": "1", text: String(selCount()) })),
+        h("button", { class: "btn btn-primary", "data-review-btn": "1", disabled: !selCount() || S.busy, onclick: startReview },
+          "Weiter: Metadaten prüfen ›"))));
+
+    body.appendChild(h("div", { class: "ennu-filters" }, FILTERS.map(function (f) {
+      if ((f[0] === "image" || f[0] === "video") && !hasVideos) return null;
+      return h("button", { class: "ennu-filter" + (S.filter === f[0] ? " is-active" : ""),
+        onclick: function () { S.filter = f[0]; S.gridPage = 0; render(); } }, f[1]);
+    }), h("span", { class: "ennu-filter-hint", text: "Klick = auswählen · ⛶ oder Doppelklick = groß ansehen" })));
+
+    var visible = filteredItems(items);
+    var pages = Math.max(1, Math.ceil(visible.length / GRID_PAGE));
+    if (S.gridPage >= pages) S.gridPage = pages - 1;
+    var slice = visible.slice(S.gridPage * GRID_PAGE, (S.gridPage + 1) * GRID_PAGE);
+    if (!slice.length) { body.appendChild(emptyState("∅", "Nichts in diesem Filter", null)); return; }
+    var clickTimer = null;
+    body.appendChild(h("div", { class: "ennu-grid ennu-media-grid" }, slice.map(function (i) {
+      var card = h("div", {
+        class: "ennu-media" + (S.selected[i.key] ? " is-selected" : "") + (i.imported ? " is-imported" : ""),
+        dataset: { key: i.key },
+        onclick: function () {
+          // delay a little so a double click opens the viewer without toggling twice
+          clearTimeout(clickTimer);
+          clickTimer = setTimeout(function () { toggleSelect(i.key); }, 180);
+        },
+        ondblclick: function () { clearTimeout(clickTimer); openGallerySpotlight(i.key); }
+      },
+        h("img", { src: i.thumb, loading: "lazy", referrerpolicy: "no-referrer", alt: "" }),
         h("span", { class: "ennu-num", text: (i.kind === "video" ? "🎬 " : "") + "#" + i.num }),
-        i.imported ? h("span", { class: "ennu-badge ennu-ok ennu-corner", text: "✓" }) : null,
-        h("span", { class: "ennu-check", text: sel ? "☑" : "☐" }));
+        i.imported ? h("span", { class: "ennu-status-badge ennu-ok", text: "✓ importiert" }) : null,
+        h("span", { class: "ennu-check", "aria-hidden": "true", text: "✓" }),
+        h("button", { class: "ennu-zoom", title: "Groß ansehen", onclick: function (ev) { ev.stopPropagation(); openGallerySpotlight(i.key); } }, "⛶"));
+      return card;
     })));
     if (pages > 1) {
-      var nav = h("div", { class: "ennu-row ennu-pages" });
+      var nav = h("div", { class: "ennu-pagination ennu-pages" });
       for (var n = 0; n < pages; n++) {
         (function (n) {
           nav.appendChild(h("button", { class: "btn btn-sm " + (n === S.gridPage ? "btn-primary" : "btn-secondary"),
@@ -255,30 +399,400 @@
     }
   }
 
+  function toggleSelect(key, value) {
+    var on = value === undefined ? !S.selected[key] : !!value;
+    if (on) S.selected[key] = true; else delete S.selected[key];
+    refreshSelection();
+  }
+
+  // Update selection marks without a full re-render (keeps scroll and image loading smooth).
+  function refreshSelection() {
+    if (!root) return;
+    var n = selCount();
+    root.querySelectorAll("[data-sel-count]").forEach(function (el) { el.textContent = String(n); });
+    root.querySelectorAll(".ennu-media[data-key]").forEach(function (el) {
+      el.classList.toggle("is-selected", !!S.selected[el.dataset.key]);
+    });
+    root.querySelectorAll("[data-review-btn]").forEach(function (el) { el.disabled = !n || S.busy; });
+    if (S.drawer) {
+      var old = root.querySelector(".ennu-drawer-backdrop");
+      if (old) root.replaceChild(renderDrawer(), old);
+    }
+    if (S.filter === "selected") render();
+  }
+
+  function openGallerySpotlight(key) {
+    var items = filteredItems(S.preview.items);
+    var idx = Math.max(0, items.findIndex(function (i) { return i.key === key; }));
+    openSpotlight({ mode: "select", items: items, index: idx, onClose: function () { refreshSelection(); } });
+  }
+
+  // ------------------------------------------------------- selection drawer
+  function renderDrawer() {
+    var items = selectedItems();
+    function close() { S.drawer = false; render(); }
+    var images = items.filter(function (i) { return i.kind === "image"; }).length;
+    return h("div", { class: "ennu-drawer-backdrop", onclick: function (ev) { if (ev.target === ev.currentTarget) close(); } },
+      h("aside", { class: "ennu-drawer" },
+        h("div", { class: "ennu-drawer-head" },
+          h("div", null,
+            h("div", { class: "ennu-eyebrow", text: "Auswahl" }),
+            h("h3", { text: plural(items.length, "Datei", "Dateien") }),
+            h("small", { text: images + " Bilder · " + (items.length - images) + " Videos" })),
+          h("button", { class: "ennu-icon-button", title: "Schließen", onclick: close }, "×")),
+        h("div", { class: "ennu-drawer-body" },
+          items.length ? h("div", { class: "ennu-drawer-grid" }, items.slice(0, 600).map(function (i, idx) {
+            return h("div", { class: "ennu-drawer-item" },
+              h("img", { src: i.thumb, loading: "lazy", referrerpolicy: "no-referrer", alt: "",
+                onclick: function () { openSpotlight({ mode: "select", items: items, index: idx, onClose: function () { refreshSelection(); } }); } }),
+              h("span", { class: "ennu-num", text: kindIcon(i) + " #" + i.num }),
+              h("button", { class: "ennu-drawer-remove", title: "Aus Auswahl entfernen", onclick: function () { toggleSelect(i.key, false); } }, "×"));
+          })) : emptyState("☐", "Nichts ausgewählt", "Klicke im Raster auf Bilder, um sie auszuwählen."),
+          items.length > 600 ? h("p", { class: "ennu-small", text: "(die ersten 600 angezeigt)" }) : null),
+        h("div", { class: "ennu-drawer-foot" },
+          h("button", { class: "btn btn-secondary", disabled: !items.length, onclick: function () { S.selected = {}; refreshSelection(); } }, "Alle entfernen"),
+          h("button", { class: "btn btn-primary", "data-review-btn": "1", disabled: !items.length || S.busy,
+            onclick: function () { S.drawer = false; startReview(); } }, "Weiter: Metadaten prüfen ›"))));
+  }
+
+  // ------------------------------------------------------------- spotlight
+  // One viewer for both browsing ("select") and per-file assignment ("classify").
+  var SP = null;
+
+  function openSpotlight(cfg) {
+    closeSpotlight(true);
+    SP = { mode: cfg.mode, items: cfg.items, index: cfg.index || 0, onClose: cfg.onClose,
+      zoom: 1, panX: 0, panY: 0, drag: null };
+    var img = h("img", { class: "ennu-sp-image", alt: "", draggable: "false", referrerpolicy: "no-referrer" });
+    var media = h("div", { class: "ennu-sp-media" }, img);
+    var shell = h("div", { class: "ennu-sp-media-shell" }, media, h("div", { class: "ennu-sp-video-note" }));
+    var overlay = h("div", { class: "ennu-spotlight", id: "ennu-spotlight" },
+      h("div", { class: "ennu-sp-stage" },
+        h("div", { class: "ennu-sp-topbar" },
+          h("div", { class: "ennu-sp-counter" }),
+          h("div", { class: "ennu-sp-tools" },
+            spButton("Verkleinern (−)", "−", function () { spZoomBy(1 / 1.25); }),
+            h("div", { class: "ennu-sp-zoom-value", text: "100%" }),
+            spButton("Vergrößern (+)", "+", function () { spZoomBy(1.25); }),
+            spButton("Zoom zurücksetzen (0)", "1:1", spResetZoom),
+            spButton("Vollbild (F)", "⛶", spFullscreen),
+            spButton("Schließen (Esc)", "×", function () { closeSpotlight(); }))),
+        h("button", { class: "ennu-sp-arrow ennu-sp-prev", title: "Vorheriges (←)", onclick: function () { spMove(-1); } }, "‹"),
+        shell,
+        h("button", { class: "ennu-sp-arrow ennu-sp-next", title: "Nächstes (→)", onclick: function () { spMove(1); } }, "›"),
+        h("div", { class: "ennu-sp-thumbs" }),
+        h("div", { class: "ennu-sp-footer" },
+          h("div", { class: "ennu-sp-info" },
+            h("div", { class: "ennu-sp-title" }),
+            h("div", { class: "ennu-sp-meta" })),
+          h("div", { class: "ennu-sp-actions" }))));
+    overlay.addEventListener("click", function (ev) {
+      if (ev.target === overlay || ev.target.classList.contains("ennu-sp-media-shell")) closeSpotlight();
+    });
+    shell.addEventListener("wheel", function (ev) {
+      ev.preventDefault();
+      spZoomAt(ev.deltaY < 0 ? 1.15 : 1 / 1.15, ev.clientX, ev.clientY);
+    }, { passive: false });
+    media.addEventListener("dblclick", function (ev) {
+      if (SP.zoom > 1.01) spResetZoom(); else spZoomAt(2.2, ev.clientX, ev.clientY);
+    });
+    media.addEventListener("mousedown", function (ev) {
+      if (SP.zoom <= 1.01 || ev.button !== 0) return;
+      ev.preventDefault();
+      SP.drag = { x: ev.clientX, y: ev.clientY, px: SP.panX, py: SP.panY };
+      media.classList.add("is-panning");
+    });
+    overlay.addEventListener("touchstart", function (ev) {
+      if (ev.touches.length === 1) SP.touch = { x: ev.touches[0].clientX, t: Date.now() };
+    }, { passive: true });
+    overlay.addEventListener("touchend", function (ev) {
+      if (!SP || !SP.touch || SP.zoom > 1.01) return;
+      var dx = ev.changedTouches[0].clientX - SP.touch.x;
+      if (Math.abs(dx) > 50 && Date.now() - SP.touch.t < 600) spMove(dx < 0 ? 1 : -1);
+      SP.touch = null;
+    });
+    document.body.appendChild(overlay);
+    document.body.classList.add("ennu-no-scroll");
+    document.addEventListener("keydown", spKey);
+    document.addEventListener("mousemove", spPanMove);
+    document.addEventListener("mouseup", spPanEnd);
+    spRender();
+  }
+
+  function spButton(title, label, fn) {
+    return h("button", { class: "ennu-sp-tool", title: title, onclick: fn }, label);
+  }
+
+  function closeSpotlight(silent) {
+    var el = document.getElementById("ennu-spotlight");
+    if (el) el.remove();
+    document.body.classList.remove("ennu-no-scroll");
+    document.removeEventListener("keydown", spKey);
+    document.removeEventListener("mousemove", spPanMove);
+    document.removeEventListener("mouseup", spPanEnd);
+    if (document.fullscreenElement) { try { document.exitFullscreen(); } catch (e) { /* ignore */ } }
+    var cb = SP && SP.onClose;
+    SP = null;
+    if (cb && !silent) cb();
+  }
+
+  function spItem() { return SP && SP.items[SP.index]; }
+
+  function spMove(delta) {
+    if (!SP || !SP.items.length) return;
+    SP.index = (SP.index + delta + SP.items.length) % SP.items.length;
+    spRender();
+  }
+
+  function spKey(ev) {
+    if (!SP) return;
+    var tag = (ev.target && ev.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    var k = ev.key;
+    if (k === "Escape") { closeSpotlight(); }
+    else if (k === "ArrowRight") { spMove(1); }
+    else if (k === "ArrowLeft") { spMove(-1); }
+    else if (k === "+" || k === "=") { spZoomBy(1.25); }
+    else if (k === "-") { spZoomBy(1 / 1.25); }
+    else if (k === "0") { spResetZoom(); }
+    else if (k === "f" || k === "F") { spFullscreen(); }
+    else if (k === " " && SP.mode === "select") { toggleSelect(spItem().key); spRenderActions(); }
+    else if (SP.mode === "classify" && /^[1-9]$/.test(k)) {
+      var col = classifyColumns()[parseInt(k, 10) - 1];
+      if (col) { toggleExclude(spItem().key, col); spRenderActions(); }
+    } else if (SP.mode === "classify" && (k === "a" || k === "A")) {
+      setAllForFile(spItem().key, true); spRenderActions();
+    } else if (SP.mode === "classify" && (k === "n" || k === "N")) {
+      setAllForFile(spItem().key, false); spRenderActions();
+    } else return;
+    ev.preventDefault();
+  }
+
+  function spEl(sel) { var o = document.getElementById("ennu-spotlight"); return o && o.querySelector(sel); }
+
+  function spRender() {
+    var item = spItem();
+    if (!item) return;
+    var img = spEl(".ennu-sp-image");
+    var note = spEl(".ennu-sp-video-note");
+    spResetZoom();
+    // thumbnail first (already cached), then swap in the full-size image when it is loaded
+    img.src = item.thumb || item.url;
+    clear(note);
+    note.style.display = "none";
+    if (item.kind === "video") {
+      note.style.display = "";
+      append(note, [h("span", { class: "ennu-sp-video-icon", text: "▶" }),
+        h("div", null, h("b", { text: "Video" }),
+          h("small", { text: "erome erlaubt keine Wiedergabe außerhalb der eigenen Seite - hier nur das Vorschaubild." })),
+        item.page_url ? h("a", { class: "btn btn-sm btn-secondary", href: item.page_url, target: "_blank", rel: "noreferrer" }, "Auf erome ansehen ↗") : null]);
+    } else if (item.url && item.url !== item.thumb) {
+      var key = item.key;
+      var full = new Image();
+      full.referrerPolicy = "no-referrer";
+      full.onload = function () { if (spItem() && spItem().key === key) img.src = item.url; };
+      full.src = item.url;
+    }
+    spEl(".ennu-sp-counter").textContent = (SP.index + 1) + " / " + SP.items.length;
+    var p = S.preview || {};
+    var title = p.type === "model" ? p.model.name : p.album ? p.album.title : "";
+    spEl(".ennu-sp-title").textContent = (title ? title + " · " : "") + (item.kind === "video" ? "Video" : "Bild") + " #" + item.num;
+    var meta = clear(spEl(".ennu-sp-meta"));
+    append(meta, [
+      item.imported ? h("span", { class: "ennu-chip ennu-chip-ok", text: "✓ bereits importiert" }) : null,
+      SP.mode === "classify"
+        ? h("span", { class: "ennu-sp-hint", text: "Tasten 1-9 schalten Performer/Tags für diese Datei, A = alle, N = keine, ←/→ blättern" })
+        : h("span", { class: "ennu-sp-hint", text: "Leertaste = auswählen, ←/→ blättern, Mausrad = Zoom" })]);
+    spRenderActions();
+    spRenderThumbs();
+    // preload neighbours
+    [1, -1].forEach(function (d) {
+      var n = SP.items[(SP.index + d + SP.items.length) % SP.items.length];
+      if (n && n.kind === "image" && n.url) { var pre = new Image(); pre.referrerPolicy = "no-referrer"; pre.src = n.url; }
+    });
+  }
+
+  function spRenderActions() {
+    var item = spItem();
+    var box = clear(spEl(".ennu-sp-actions"));
+    if (!item) return;
+    if (SP.mode === "select") {
+      var on = !!S.selected[item.key];
+      box.appendChild(h("button", { class: "ennu-sp-select" + (on ? " is-on" : ""),
+        onclick: function () { toggleSelect(item.key); spRenderActions(); spRenderThumbs(); } },
+        h("span", { class: "ennu-sp-select-box", text: on ? "✓" : "" }),
+        on ? "Ausgewählt" : "Auswählen"));
+      box.appendChild(h("span", { class: "ennu-sp-selcount", text: selCount() + " ausgewählt" }));
+      return;
+    }
+    var cols = classifyColumns();
+    if (!cols.length) {
+      box.appendChild(h("span", { class: "ennu-small", text: "Keine Performer/Tags zum Zuordnen (Schritt 2 prüfen)." }));
+      return;
+    }
+    var chips = h("div", { class: "ennu-sp-chips" });
+    cols.forEach(function (c, idx) {
+      var active = !isExcluded(item.key, c);
+      chips.appendChild(h("button", {
+        class: "ennu-assign-chip ennu-assign-" + c.kind + (active ? " is-on" : ""),
+        title: (active ? "zugeordnet" : "nicht zugeordnet") + " - klicken oder Taste " + (idx + 1),
+        onclick: function () { toggleExclude(item.key, c); spRenderActions(); spRenderThumbs(); }
+      }, idx < 9 ? h("kbd", { text: String(idx + 1) }) : null,
+        h("span", { text: (c.kind === "performers" ? "👤 " : "#") + c.label }),
+        h("b", { text: active ? "✓" : "–" })));
+    });
+    box.appendChild(chips);
+    box.appendChild(h("div", { class: "ennu-sp-chip-actions" },
+      h("button", { class: "btn btn-sm btn-secondary", onclick: function () { setAllForFile(item.key, true); spRenderActions(); spRenderThumbs(); } }, "Alle (A)"),
+      h("button", { class: "btn btn-sm btn-secondary", onclick: function () { setAllForFile(item.key, false); spRenderActions(); spRenderThumbs(); } }, "Keine (N)")));
+  }
+
+  function spRenderThumbs() {
+    var strip = clear(spEl(".ennu-sp-thumbs"));
+    var from = Math.max(0, SP.index - THUMB_WINDOW), to = Math.min(SP.items.length, SP.index + THUMB_WINDOW + 1);
+    var active = null;
+    for (var n = from; n < to; n++) {
+      (function (n) {
+        var it = SP.items[n];
+        var cls = "ennu-sp-thumb" + (n === SP.index ? " is-active" : "");
+        if (SP.mode === "select" && S.selected[it.key]) cls += " is-selected";
+        if (SP.mode === "classify" && hasExclusions(it.key)) cls += " is-partial";
+        var t = h("button", { class: cls, title: "#" + it.num, onclick: function () { SP.index = n; spRender(); } },
+          h("img", { src: it.thumb, loading: "lazy", referrerpolicy: "no-referrer", alt: "" }),
+          it.kind === "video" ? h("span", { text: "▶" }) : null);
+        if (n === SP.index) active = t;
+        strip.appendChild(t);
+      })(n);
+    }
+    if (active) active.scrollIntoView({ block: "nearest", inline: "center" });
+  }
+
+  function spApply() {
+    var media = spEl(".ennu-sp-media");
+    if (!media) return;
+    media.style.transform = "translate(" + SP.panX + "px," + SP.panY + "px) scale(" + SP.zoom + ")";
+    media.classList.toggle("is-zoomed", SP.zoom > 1.01);
+    var v = spEl(".ennu-sp-zoom-value");
+    if (v) v.textContent = Math.round(SP.zoom * 100) + "%";
+  }
+  function spResetZoom() { if (!SP) return; SP.zoom = 1; SP.panX = 0; SP.panY = 0; spApply(); }
+  function spZoomBy(f) {
+    var shell = spEl(".ennu-sp-media-shell");
+    if (!shell) return;
+    var r = shell.getBoundingClientRect();
+    spZoomAt(f, r.left + r.width / 2, r.top + r.height / 2);
+  }
+  function spZoomAt(f, cx, cy) {
+    if (!SP) return;
+    var shell = spEl(".ennu-sp-media-shell");
+    var r = shell.getBoundingClientRect();
+    var nz = Math.min(8, Math.max(1, SP.zoom * f));
+    var real = nz / SP.zoom;
+    var ox = cx - (r.left + r.width / 2), oy = cy - (r.top + r.height / 2);
+    SP.panX = ox - (ox - SP.panX) * real;
+    SP.panY = oy - (oy - SP.panY) * real;
+    SP.zoom = nz;
+    if (nz <= 1.001) { SP.panX = 0; SP.panY = 0; }
+    spApply();
+  }
+  function spPanMove(ev) {
+    if (!SP || !SP.drag) return;
+    SP.panX = SP.drag.px + (ev.clientX - SP.drag.x);
+    SP.panY = SP.drag.py + (ev.clientY - SP.drag.y);
+    spApply();
+  }
+  function spPanEnd() {
+    if (!SP || !SP.drag) return;
+    SP.drag = null;
+    var m = spEl(".ennu-sp-media");
+    if (m) m.classList.remove("is-panning");
+  }
+  function spFullscreen() {
+    var el = document.getElementById("ennu-spotlight");
+    if (!el) return;
+    if (document.fullscreenElement) document.exitFullscreen();
+    else if (el.requestFullscreen) el.requestFullscreen().catch(function () { /* not allowed */ });
+  }
+
+  // ------------------------------------------------ per-file assignment state
+  // Columns = performers and tags that will be applied (not skipped, not the marker tag).
+  function classifyColumns() {
+    var r = S.review;
+    if (!r) return [];
+    var cols = [];
+    r.performers.forEach(function (e) {
+      if (e.action !== "skip") cols.push({ kind: "performers", name: e.name, label: e.action === "use" && e.target ? e.target : e.name });
+    });
+    r.tags.forEach(function (e) {
+      if (e.action !== "skip" && !e.marker) cols.push({ kind: "tags", name: e.name, label: e.action === "use" && e.target ? e.target : e.name });
+    });
+    return cols;
+  }
+  function isExcluded(key, col) {
+    var ex = S.exclude[key];
+    return !!(ex && ex[col.kind] && ex[col.kind][col.name]);
+  }
+  function setExcluded(key, col, value) {
+    var ex = S.exclude[key] || (S.exclude[key] = { performers: {}, tags: {} });
+    if (value) ex[col.kind][col.name] = true; else delete ex[col.kind][col.name];
+  }
+  function toggleExclude(key, col) { setExcluded(key, col, !isExcluded(key, col)); }
+  function setAllForFile(key, on) {
+    classifyColumns().forEach(function (c) { setExcluded(key, c, !on); });
+  }
+  function hasExclusions(key) {
+    return classifyColumns().some(function (c) { return isExcluded(key, c); });
+  }
+  function columnCount(col, items) {
+    return items.filter(function (i) { return !isExcluded(i.key, col); }).length;
+  }
+  function excludePayload() {
+    var cols = classifyColumns();
+    var out = {};
+    Object.keys(S.exclude).forEach(function (key) {
+      if (!S.selected[key]) return;
+      var o = { performers: [], tags: [] };
+      cols.forEach(function (c) { if (isExcluded(key, c)) o[c.kind].push(c.name); });
+      if (o.performers.length || o.tags.length) out[key] = o;
+    });
+    return out;
+  }
+
+  // ------------------------------------------------------------- review
+  var STEPS = [
+    ["details", "Details", "Titel, Datum und Beschreibung"],
+    ["mapping", "Zuordnung", "Performer, Studio und Tags mit Stash abgleichen"],
+    ["files", "Pro Datei", "Bilder ansehen und Performer/Tags je Datei zuordnen"],
+    ["final", "Prüfen", "Zusammenfassung und Import"]
+  ];
+
   function startReview() {
     guarded(async function () {
       var reviewed = await op({ mode: "review", draft: S.preview.draft });
       reviewed.organized = false;
       reviewed.watch = S.preview.type === "model" && !S.preview.watch;
       S.review = reviewed;
+      S.step = 0;
+      S.matrixPage = 0;
+      S.drawer = false;
+      window.scrollTo(0, 0);
     });
   }
 
-  // ------------------------------------------------------------- review
   var STATUS_LABEL = { exists: "vorhanden", mapped: "gemappt", missing: "neu", ignored: "ignoriert" };
 
   function entityRow(kind, e, onRemove) {
-    var row = h("div", { class: "ennu-entity" });
+    var row = h("div", { class: "ennu-entity-row" });
     function draw() {
       clear(row);
-      var target = e.action === "use" ? (e.target || e.name) : e.action === "create" ? e.name + " (wird angelegt)" : "-";
+      var target = e.action === "use" ? (e.target || e.name) : e.action === "create" ? e.name + " (wird angelegt)" : "wird ignoriert";
       var actions = h("select", { class: "form-control form-control-sm ennu-select",
         onchange: function () { e.action = actions.value; draw(); } },
         e.id ? h("option", { value: "use", text: "Verwenden: " + (e.target || e.name) }) : null,
         h("option", { value: "create", text: "Neu anlegen" }),
         h("option", { value: "skip", text: "Ignorieren" }));
       actions.value = e.action;
-      var search = h("input", { class: "form-control form-control-sm ennu-map-input", placeholder: "… oder mappen auf (suchen)" });
+      var search = h("input", { class: "form-control form-control-sm ennu-map-input", placeholder: "… oder in Stash suchen und mappen" });
       var results = h("div", { class: "ennu-map-results" });
       var timer = null;
       search.addEventListener("input", function () {
@@ -288,24 +802,31 @@
           if (!search.value.trim()) return;
           try {
             var list = await op({ mode: "search_entities", kind: kind, q: search.value.trim() });
+            if (!list.length) results.appendChild(h("span", { class: "ennu-small", text: "nichts gefunden" }));
             list.forEach(function (x) {
-              results.appendChild(h("button", { class: "btn btn-sm btn-outline-secondary", onclick: function () {
+              results.appendChild(h("button", { class: "ennu-chip ennu-chip-button", onclick: function () {
                 e.id = x.id; e.target = x.name; e.action = "use"; e.status = "mapped"; draw();
               } }, x.name));
             });
           } catch (err) { results.textContent = err.message; }
         }, 300);
       });
+      row.className = "ennu-entity-row ennu-entity-" + e.action;
       append(row, [
-        h("span", { class: "ennu-entity-name", text: e.name + (e.marker ? " (Import-Markierung)" : "") }),
-        h("span", { class: "ennu-badge ennu-st-" + e.status, text: STATUS_LABEL[e.status] || e.status }),
-        actions,
-        e.action === "skip" && !e.marker ? h("label", { class: "ennu-small" },
-          h("input", { type: "checkbox", checked: e.remember_ignore, onchange: function (ev) { e.remember_ignore = ev.target.checked; } }),
-          " immer ignorieren") : null,
-        h("span", { class: "ennu-entity-target", text: "→ " + target }),
-        search, results,
-        onRemove ? h("button", { class: "btn btn-sm btn-link", onclick: onRemove }, "✕") : null
+        h("div", { class: "ennu-entity-main" },
+          h("div", { class: "ennu-entity-name" },
+            h("strong", { text: e.name }),
+            e.marker ? h("small", { text: "Import-Markierung" }) : null),
+          h("span", { class: "ennu-badge ennu-st-" + e.status, text: STATUS_LABEL[e.status] || e.status }),
+          h("span", { class: "ennu-entity-target", text: "→ " + target })),
+        h("div", { class: "ennu-entity-controls" },
+          actions,
+          e.marker ? null : search,
+          e.action === "skip" && !e.marker ? h("label", { class: "ennu-small ennu-inline-check" },
+            h("input", { type: "checkbox", checked: e.remember_ignore, onchange: function (ev) { e.remember_ignore = ev.target.checked; } }),
+            " immer ignorieren") : null,
+          onRemove ? h("button", { class: "ennu-icon-button", title: "Entfernen", onclick: onRemove }, "×") : null),
+        results
       ]);
     }
     draw();
@@ -314,67 +835,218 @@
 
   function renderReview(body) {
     var r = S.review;
+    var items = selectedItems();
+    var images = items.filter(function (i) { return i.kind === "image"; }).length;
+    body.appendChild(h("div", { class: "ennu-scene-header" },
+      h("div", null,
+        h("div", { class: "ennu-eyebrow", text: "Import prüfen" }),
+        h("h2", { text: r.title || "(ohne Titel)" }),
+        h("div", { class: "ennu-facts" },
+          h("span", { class: "ennu-chip ennu-chip-accent", text: plural(items.length, "Datei", "Dateien") }),
+          h("span", { class: "ennu-chip", text: images + " Bilder" }),
+          h("span", { class: "ennu-chip", text: (items.length - images) + " Videos" }))),
+      h("div", { class: "ennu-scene-actions" },
+        h("button", { class: "btn btn-secondary", onclick: function () { S.review = null; render(); } }, "‹ Zurück zur Auswahl"))));
+
+    body.appendChild(h("div", { class: "ennu-stepper" }, STEPS.map(function (s, idx) {
+      return h("button", { class: "ennu-stepper-item" + (idx === S.step ? " is-active" : "") + (idx < S.step ? " is-done" : ""),
+        onclick: function () { S.step = idx; render(); window.scrollTo(0, 0); } },
+        h("span", { text: idx < S.step ? "✓" : String(idx + 1) }),
+        h("div", null, h("strong", { text: s[1] }), h("small", { text: s[2] })));
+    })));
+
+    var section = h("section", { class: "ennu-review-step" });
+    body.appendChild(section);
+    if (S.step === 0) renderStepDetails(section, r, items);
+    else if (S.step === 1) renderStepMapping(section, r);
+    else if (S.step === 2) renderStepFiles(section, items);
+    else renderStepFinal(section, r, items);
+
+    var last = S.step === STEPS.length - 1;
+    body.appendChild(h("div", { class: "ennu-review-footer" },
+      h("button", { class: "btn btn-secondary", onclick: function () {
+        if (S.step === 0) { S.review = null; } else { S.step -= 1; }
+        render(); window.scrollTo(0, 0);
+      } }, S.step === 0 ? "‹ Auswahl" : "‹ Zurück"),
+      h("div", { class: "ennu-review-footer-copy", text: "Schritt " + (S.step + 1) + " von " + STEPS.length }),
+      last
+        ? h("button", { class: "btn btn-primary btn-lg", disabled: S.busy || !items.length, onclick: submitImport },
+            "⇣ Importieren (" + items.length + ")")
+        : h("button", { class: "btn btn-primary", onclick: function () { S.step += 1; render(); window.scrollTo(0, 0); } },
+            "Weiter: " + STEPS[S.step + 1][1] + " ›")));
+  }
+
+  function stepHeading(title, copy) {
+    return h("div", { class: "ennu-section-heading" }, h("h3", { text: title }), copy ? h("p", { text: copy }) : null);
+  }
+
+  function renderStepDetails(section, r, items) {
     var p = S.preview;
-    var selectedCount = Object.keys(S.selected).length;
-    body.appendChild(h("div", { class: "ennu-row" },
-      h("button", { class: "btn btn-secondary btn-sm", onclick: function () { S.review = null; render(); } }, "← Zurück zur Auswahl"),
-      h("b", { text: selectedCount + " Datei(en) werden importiert" })));
+    section.appendChild(stepHeading("Details", "Diese Angaben bekommen Galerie und Szenen in Stash."));
+    var form = h("div", { class: "ennu-form" },
+      h("label", { class: "ennu-field" }, h("span", { text: "Titel" }),
+        h("input", { class: "form-control", value: r.title, oninput: function (ev) { r.title = ev.target.value; } })),
+      h("div", { class: "ennu-field-row" },
+        h("label", { class: "ennu-field" }, h("span", { text: "Datum" }),
+          h("input", { class: "form-control", type: "date", value: r.date || "", onchange: function (ev) { r.date = ev.target.value || null; } })),
+        h("label", { class: "ennu-option-card" },
+          h("input", { type: "checkbox", checked: r.organized, onchange: function (ev) { r.organized = ev.target.checked; } }),
+          h("div", null, h("strong", { text: "Als organisiert markieren" }), h("small", { text: "setzt 'organized' auf Galerie, Bilder und Szenen" }))),
+        p.type === "model" && !p.watch ? h("label", { class: "ennu-option-card" },
+          h("input", { type: "checkbox", checked: r.watch, onchange: function (ev) { r.watch = ev.target.checked; } }),
+          h("div", null, h("strong", { text: "In meine Liste aufnehmen" }), h("small", { text: "neue Bilder dieses Models später zählen" }))) : null),
+      p.type === "album" ? h("label", { class: "ennu-field" }, h("span", { text: "Beschreibung" }),
+        h("textarea", { class: "form-control", rows: 3, oninput: function (ev) { r.details = ev.target.value; } }, r.details || "")) : null);
+    var thumbs = items.slice(0, 12);
+    section.appendChild(h("div", { class: "ennu-two-col" }, form,
+      h("div", { class: "ennu-review-thumbs" },
+        h("div", { class: "ennu-eyebrow", text: "Auswahl (" + items.length + ")" }),
+        h("div", { class: "ennu-review-thumb-grid" }, thumbs.map(function (i, idx) {
+          return h("button", { class: "ennu-review-thumb", onclick: function () { openSpotlight({ mode: "select", items: items, index: idx, onClose: render }); } },
+            h("img", { src: i.thumb, loading: "lazy", referrerpolicy: "no-referrer", alt: "" }),
+            i.kind === "video" ? h("span", { text: "▶" }) : null);
+        })),
+        items.length > thumbs.length ? h("small", { text: "+ " + (items.length - thumbs.length) + " weitere" }) : null)));
+  }
 
-    var form = h("div", { class: "ennu-review" });
-    form.appendChild(h("label", { text: "Titel" }));
-    form.appendChild(h("input", { class: "form-control", value: r.title, oninput: function (ev) { r.title = ev.target.value; } }));
-    form.appendChild(h("div", { class: "ennu-row" },
-      h("label", { text: "Datum " }),
-      h("input", { class: "form-control ennu-date", type: "date", value: r.date || "", onchange: function (ev) { r.date = ev.target.value || null; } }),
-      h("label", { class: "ennu-small" }, h("input", { type: "checkbox", checked: r.organized, onchange: function (ev) { r.organized = ev.target.checked; } }), " als organisiert markieren"),
-      p.type === "model" && !p.watch ? h("label", { class: "ennu-small" },
-        h("input", { type: "checkbox", checked: r.watch, onchange: function (ev) { r.watch = ev.target.checked; } }),
-        " Model in meine Liste aufnehmen") : null));
-    if (p.type === "album") {
-      form.appendChild(h("label", { text: "Beschreibung" }));
-      form.appendChild(h("textarea", { class: "form-control", rows: 2, oninput: function (ev) { r.details = ev.target.value; } }, r.details || ""));
-    }
+  function addEntityInput(kind, list, placeholder) {
+    var input = h("input", { class: "form-control form-control-sm ennu-add", placeholder: placeholder,
+      onkeydown: function (ev) {
+        if (ev.key !== "Enter" || !input.value.trim()) return;
+        var name = input.value.trim();
+        guarded(async function () {
+          var draft = { performers: [], tags: [] };
+          draft[kind] = [{ name: name }];
+          var rv = await op({ mode: "review", draft: draft });
+          list.push(rv[kind][0]);
+        });
+      } });
+    return input;
+  }
 
-    form.appendChild(h("h4", { text: "Performer" }));
+  function renderStepMapping(section, r) {
+    section.appendChild(stepHeading("Zuordnung", "Jeder Name wird mit Stash abgeglichen: vorhanden, neu anlegen, ignorieren oder auf einen anderen Eintrag mappen. Mappings werden für nächste Importe gemerkt."));
+    var perf = h("div", { class: "ennu-entity-section" },
+      h("div", { class: "ennu-entity-section-head" }, h("h4", { text: "👤 Performer (" + r.performers.length + ")" })));
     r.performers.forEach(function (e, idx) {
-      form.appendChild(entityRow("performer", e, function () { r.performers.splice(idx, 1); render(); }));
+      perf.appendChild(entityRow("performer", e, function () { r.performers.splice(idx, 1); render(); }));
     });
-    var addPerf = h("input", { class: "form-control form-control-sm ennu-add", placeholder: "Performer hinzufügen (Name, Enter)",
-      onkeydown: function (ev) {
-        if (ev.key !== "Enter" || !addPerf.value.trim()) return;
-        var name = addPerf.value.trim();
-        guarded(async function () {
-          var rv = await op({ mode: "review", draft: { performers: [{ name: name }], tags: [] } });
-          r.performers.push(rv.performers[0]);
-        });
-      } });
-    form.appendChild(addPerf);
+    if (!r.performers.length) perf.appendChild(h("p", { class: "ennu-small ennu-muted", text: "Noch keine Performer." }));
+    perf.appendChild(addEntityInput("performers", r.performers, "Performer hinzufügen (Name, Enter)"));
+    section.appendChild(perf);
 
-    form.appendChild(h("h4", { text: "Studio" }));
-    if (r.studio) form.appendChild(entityRow("studio", r.studio, function () { r.studio = null; render(); }));
-    else form.appendChild(h("div", { class: "ennu-small", text: "kein Studio" }));
+    var studio = h("div", { class: "ennu-entity-section" },
+      h("div", { class: "ennu-entity-section-head" }, h("h4", { text: "🏢 Studio" })));
+    if (r.studio) studio.appendChild(entityRow("studio", r.studio, function () { r.studio = null; render(); }));
+    else studio.appendChild(h("p", { class: "ennu-small ennu-muted", text: "Kein Studio." }));
+    section.appendChild(studio);
 
-    form.appendChild(h("h4", { text: "Tags (" + r.tags.length + ")" }));
-    form.appendChild(h("div", { class: "ennu-row" },
-      h("button", { class: "btn btn-sm btn-secondary", onclick: function () { r.tags.forEach(function (t) { if (t.status === "missing") t.action = "create"; }); render(); } }, "alle neuen anlegen"),
-      h("button", { class: "btn btn-sm btn-secondary", onclick: function () { r.tags.forEach(function (t) { if (t.status === "missing") t.action = "skip"; }); render(); } }, "alle neuen ignorieren")));
+    var tags = h("div", { class: "ennu-entity-section" },
+      h("div", { class: "ennu-entity-section-head" },
+        h("h4", { text: "# Tags (" + r.tags.length + ")" }),
+        h("div", { class: "ennu-toolbar-group" },
+          h("button", { class: "btn btn-sm btn-secondary", onclick: function () { r.tags.forEach(function (t) { if (t.status === "missing") t.action = "create"; }); render(); } }, "alle neuen anlegen"),
+          h("button", { class: "btn btn-sm btn-secondary", onclick: function () { r.tags.forEach(function (t) { if (t.status === "missing" && !t.marker) t.action = "skip"; }); render(); } }, "alle neuen ignorieren"))));
     r.tags.forEach(function (e, idx) {
-      form.appendChild(entityRow("tag", e, function () { r.tags.splice(idx, 1); render(); }));
+      tags.appendChild(entityRow("tag", e, function () { r.tags.splice(idx, 1); render(); }));
     });
-    var addTag = h("input", { class: "form-control form-control-sm ennu-add", placeholder: "Tag hinzufügen (Name, Enter)",
-      onkeydown: function (ev) {
-        if (ev.key !== "Enter" || !addTag.value.trim()) return;
-        var name = addTag.value.trim();
-        guarded(async function () {
-          var rv = await op({ mode: "review", draft: { performers: [], tags: [{ name: name }] } });
-          r.tags.push(rv.tags[0]);
-        });
-      } });
-    form.appendChild(addTag);
+    tags.appendChild(addEntityInput("tags", r.tags, "Tag hinzufügen (Name, Enter)"));
+    section.appendChild(tags);
+  }
 
-    form.appendChild(h("div", { class: "ennu-row ennu-submit" },
-      h("button", { class: "btn btn-primary btn-lg", disabled: S.busy, onclick: submitImport }, "Importieren")));
-    body.appendChild(form);
+  function renderStepFiles(section, items) {
+    var cols = classifyColumns();
+    section.appendChild(stepHeading("Pro Datei zuordnen",
+      "Standard: alle Performer und Tags gelten für alle Dateien. Hier abwählen, was auf einem Bild nicht zu sehen ist. Die Galerie bekommt immer alle; das Studio und die Import-Markierung gelten für alle Dateien."));
+    if (!cols.length) {
+      section.appendChild(emptyState("👤", "Nichts zuzuordnen",
+        "Es gibt keine Performer oder Tags, die angewendet werden. Im Schritt 'Zuordnung' kannst du welche hinzufügen."));
+      return;
+    }
+    if (!items.length) return;
+    section.appendChild(h("div", { class: "ennu-toolbar" },
+      h("div", { class: "ennu-selection-count", text: plural(items.length, "Datei", "Dateien") + " · " + plural(cols.length, "Spalte", "Spalten") }),
+      h("div", { class: "ennu-toolbar-actions" },
+        h("button", { class: "btn btn-primary", onclick: function () {
+          openSpotlight({ mode: "classify", items: items, index: S.matrixPage * MATRIX_PAGE, onClose: render });
+        } }, "⛶ Im Großbild durchgehen"))));
+
+    var pages = Math.max(1, Math.ceil(items.length / MATRIX_PAGE));
+    if (S.matrixPage >= pages) S.matrixPage = pages - 1;
+    var start = S.matrixPage * MATRIX_PAGE;
+    var slice = items.slice(start, start + MATRIX_PAGE);
+
+    var headRow = h("tr", null, h("th", { class: "ennu-matrix-image-head", text: "Datei" }), cols.map(function (c) {
+      var n = columnCount(c, items);
+      return h("th", { class: "ennu-matrix-col ennu-matrix-" + c.kind },
+        h("div", { class: "ennu-matrix-col-head" },
+          h("strong", { title: c.name, text: (c.kind === "performers" ? "👤 " : "#") + c.label }),
+          h("small", { class: n === items.length ? "" : "is-partial", text: n + " / " + items.length }),
+          h("div", { class: "ennu-matrix-bulk" },
+            h("button", { class: "btn btn-sm btn-secondary", title: "auf allen Dateien", onclick: function () { items.forEach(function (i) { setExcluded(i.key, c, false); }); render(); } }, "Alle"),
+            h("button", { class: "btn btn-sm btn-secondary", title: "auf keiner Datei", onclick: function () { items.forEach(function (i) { setExcluded(i.key, c, true); }); render(); } }, "Keine"))));
+    }));
+    var rows = slice.map(function (i, k) {
+      var idx = start + k;
+      return h("tr", { class: "ennu-matrix-row" },
+        h("th", { class: "ennu-matrix-image", scope: "row" },
+          h("button", { class: "ennu-matrix-preview", title: "Groß ansehen und zuordnen",
+            onclick: function () { openSpotlight({ mode: "classify", items: items, index: idx, onClose: render }); } },
+            h("img", { src: i.thumb, loading: "lazy", referrerpolicy: "no-referrer", alt: "" }),
+            h("span", { text: kindIcon(i) + " #" + i.num }),
+            h("b", { "aria-hidden": "true", text: "⛶" }))),
+        cols.map(function (c) {
+          var box = h("input", { type: "checkbox", checked: !isExcluded(i.key, c), onchange: function (ev) {
+            setExcluded(i.key, c, !ev.target.checked);
+            var th = headCountEls[cols.indexOf(c)];
+            if (th) { var n = columnCount(c, items); th.textContent = n + " / " + items.length; th.className = n === items.length ? "" : "is-partial"; }
+          } });
+          return h("td", { class: "ennu-matrix-cell" }, h("label", { class: "ennu-matrix-check" }, box, h("span", { "aria-hidden": "true", text: "✓" })));
+        }));
+    });
+    var table = h("table", { class: "ennu-matrix" }, h("thead", null, headRow), h("tbody", null, rows));
+    var headCountEls = Array.prototype.slice.call(headRow.querySelectorAll(".ennu-matrix-col-head small"));
+    section.appendChild(h("div", { class: "ennu-matrix-wrap" }, table));
+    if (pages > 1) {
+      section.appendChild(h("div", { class: "ennu-pagination" },
+        h("button", { class: "btn btn-secondary", disabled: S.matrixPage === 0, onclick: function () { S.matrixPage -= 1; render(); } }, "‹ Zurück"),
+        h("div", { class: "ennu-page-status", text: "Dateien " + (start + 1) + "-" + (start + slice.length) + " von " + items.length }),
+        h("button", { class: "btn btn-secondary", disabled: S.matrixPage >= pages - 1, onclick: function () { S.matrixPage += 1; render(); } }, "Weiter ›")));
+    }
+  }
+
+  function renderStepFinal(section, r, items) {
+    var cols = classifyColumns();
+    var images = items.filter(function (i) { return i.kind === "image"; }).length;
+    var target = S.env ? (S.env.imagePath || "?") + (images < items.length && S.env.videoPath !== S.env.imagePath ? " · Videos: " + S.env.videoPath : "") : "";
+    section.appendChild(stepHeading("Prüfen & importieren", "Nach dem Klick lädt ein Stash-Task die Dateien in voller Qualität, danach folgen Scan und Metadaten automatisch."));
+    function card(label, value, extra) {
+      return h("div", { class: "ennu-summary-card" }, h("div", { class: "ennu-eyebrow", text: label }), h("div", { class: "ennu-summary-value", text: value }), extra || null);
+    }
+    var skipped = r.tags.filter(function (t) { return t.action === "skip"; }).length +
+      r.performers.filter(function (t) { return t.action === "skip"; }).length;
+    section.appendChild(h("div", { class: "ennu-summary-grid" },
+      card("Titel", r.title || "(ohne Titel)", r.date ? h("small", { text: r.date }) : null),
+      card("Dateien", plural(items.length, "Datei", "Dateien"), h("small", { text: images + " Bilder · " + (items.length - images) + " Videos" })),
+      card("Studio", r.studio && r.studio.action !== "skip" ? (r.studio.action === "use" ? r.studio.target || r.studio.name : r.studio.name + " (neu)") : "-"),
+      card("Ziel", target || "-", r.organized ? h("small", { text: "wird als organisiert markiert" }) : null)));
+    var list = h("div", { class: "ennu-final-list" });
+    if (!cols.length) list.appendChild(h("p", { class: "ennu-small ennu-muted", text: "Keine Performer oder Tags." }));
+    cols.forEach(function (c) {
+      var n = columnCount(c, items);
+      var pct = items.length ? Math.round(n / items.length * 100) : 0;
+      var entry = (c.kind === "performers" ? r.performers : r.tags).filter(function (e) { return e.name === c.name; })[0] || {};
+      list.appendChild(h("div", { class: "ennu-final-row" },
+        h("span", { class: "ennu-final-name", text: (c.kind === "performers" ? "👤 " : "#") + c.label }),
+        h("span", { class: "ennu-badge ennu-st-" + (entry.action === "create" ? "missing" : "exists"), text: entry.action === "create" ? "neu" : "vorhanden" }),
+        h("div", { class: "ennu-final-meter" }, h("div", { style: "width:" + pct + "%" })),
+        h("span", { class: "ennu-final-count" + (n < items.length ? " is-partial" : ""), text: n + " / " + items.length + " Dateien" })));
+    });
+    section.appendChild(h("div", { class: "ennu-entity-section" },
+      h("div", { class: "ennu-entity-section-head" }, h("h4", { text: "Performer & Tags pro Datei" }),
+        h("button", { class: "btn btn-sm btn-secondary", onclick: function () { S.step = 2; render(); } }, "bearbeiten")),
+      list,
+      skipped ? h("p", { class: "ennu-small ennu-muted", text: plural(skipped, "Eintrag wird", "Einträge werden") + " ignoriert." }) : null));
   }
 
   function submitImport() {
@@ -387,61 +1059,140 @@
       performers: r.performers, studio: r.studio, tags: r.tags };
     guarded(async function () {
       var res = await op({ mode: "enqueue", site: p.site, key: key, selected: all ? null : selected,
-        reviewed: reviewed, organized: r.organized, watch: !!r.watch });
+        reviewed: reviewed, organized: r.organized, watch: !!r.watch, exclude: excludePayload() });
       S.review = null;
       S.preview = null;
+      S.selected = {};
+      S.exclude = {};
       S.tab = "queue";
       S.message = { kind: "ok", text: res.files + " Datei(en) eingereiht. Download läuft als Stash-Task (Job " + res.job_id + "), danach Scan und Metadaten." };
       loadQueue();
+      window.scrollTo(0, 0);
     });
   }
 
   // -------------------------------------------------------------- queue
-  var STATUS_DE = { pending: "wartet", downloading: "lädt", downloaded: "wartet auf Scan", done: "fertig", failed: "Fehler" };
+  var STATUS_DE = { pending: "wartet", downloading: "lädt", downloaded: "Scan & Metadaten", done: "fertig", failed: "Fehler" };
+  var QSTEPS = ["Wartet", "Download", "Scan & Metadaten", "Fertig"];
+  var QSTEP_INDEX = { pending: 0, downloading: 1, downloaded: 2, done: 3 };
+
+  function isActive(list) {
+    return (list || []).some(function (q) { return q.status !== "done" && q.status !== "failed"; });
+  }
 
   async function loadQueue() {
+    var wasActive = isActive(S.queue);
     try { S.queue = await op({ mode: "queue_list" }); } catch (e) { S.message = { kind: "error", text: e.message }; }
+    var active = isActive(S.queue);
+    if (wasActive && !active) {
+      // an import just finished: refresh the "files imported" counter in the header
+      try { S.env = await op({ mode: "env" }); } catch (e) { /* header only */ }
+    }
+    if (!root || S.tab !== "queue") return;
     render();
     clearTimeout(S.queueTimer);
-    var active = (S.queue || []).some(function (q) { return q.status !== "done" && q.status !== "failed"; });
     if (active && S.tab === "queue" && root && document.body.contains(root)) {
-      S.queueTimer = setTimeout(loadQueue, 4000);
+      S.queueTimer = setTimeout(loadQueue, 2500);
     }
   }
 
+  function progressCard(e) {
+    var p = e.progress || null;
+    var stepIdx = QSTEP_INDEX[e.status];
+    var frac = 0, line = "", sub = "", indeterminate = false;
+    var now = Date.now() / 1000;
+    if (e.status === "pending") {
+      indeterminate = true;
+      line = "Wartet auf den Stash-Task …";
+      sub = "Stash führt Tasks nacheinander aus; läuft gerade ein Scan oder ein anderer Task, startet der Download danach.";
+    } else if (e.status === "downloading") {
+      if (p) {
+        var filePart = p.size ? Math.min(p.bytes / p.size, 1) : 0;
+        frac = (p.file + filePart) / Math.max(p.files, 1);
+        line = "Datei " + (p.file + 1) + " von " + p.files + (p.name ? " · " + p.name : "");
+        var bits = [];
+        if (p.size) bits.push(fmtBytes(p.bytes) + " von " + fmtBytes(p.size));
+        else if (p.bytes) bits.push(fmtBytes(p.bytes));
+        if (p.speed) bits.push(fmtBytes(p.speed) + "/s");
+        if (p.size && p.speed > 0) bits.push("noch ~" + fmtDuration((p.size - p.bytes) / p.speed) + (p.files > 1 ? " für diese Datei" : ""));
+        if (p.started) bits.push("läuft seit " + fmtDuration(now - p.started));
+        if (p.errors) bits.push(plural(p.errors, "Fehler", "Fehler"));
+        sub = bits.join(" · ");
+        if (p.updated && now - p.updated > 30) sub += " · keine Rückmeldung seit " + fmtDuration(now - p.updated);
+      } else {
+        indeterminate = true;
+        line = "Download startet …";
+      }
+    } else if (e.status === "downloaded") {
+      frac = 1; indeterminate = true;
+      line = "Download fertig - Stash scannt die Dateien, danach werden Metadaten gesetzt.";
+      sub = e.message || "";
+    }
+    return h("div", { class: "ennu-progress-card" },
+      h("div", { class: "ennu-progress-head" },
+        h("div", null,
+          h("div", { class: "ennu-eyebrow", text: (e.site === "nudostar" ? "NudoStar" : "erome") + " · Import #" + e.id }),
+          h("h3", null, h("a", { href: e.source_url.split("#")[0], target: "_blank", rel: "noreferrer", text: e.title || e.source_url })),
+          h("small", { text: (e.lazy ? "?" : plural(e.files, "Datei", "Dateien")) + (e.excluded ? " · " + e.excluded + " mit eigener Zuordnung" : "") })),
+        h("button", { class: "ennu-icon-button", title: "Aus der Warteschlange entfernen", onclick: function () {
+          if (!confirm("Eintrag entfernen? Bereits geladene Dateien bleiben liegen.")) return;
+          guarded(async function () { await op({ mode: "queue_delete", id: e.id }); await loadQueue(); });
+        } }, "×")),
+      h("div", { class: "ennu-steps" }, QSTEPS.map(function (s, idx) {
+        return h("div", { class: "ennu-step" + (idx < stepIdx ? " is-done" : idx === stepIdx ? " is-current" : "") },
+          h("span", { class: "ennu-step-dot", text: idx < stepIdx ? "✓" : String(idx + 1) }), s);
+      })),
+      h("div", { class: "ennu-meter" + (indeterminate ? " is-indeterminate" : "") },
+        h("div", { class: "ennu-meter-fill", style: "width:" + Math.round(frac * 100) + "%" })),
+      h("div", { class: "ennu-progress-text" },
+        h("strong", { text: line }),
+        indeterminate && e.status !== "downloaded" ? null : h("span", { class: "ennu-progress-pct", text: Math.round(frac * 100) + "%" })),
+      sub ? h("small", { class: "ennu-progress-sub", text: sub }) : null);
+  }
+
   function renderQueue(body) {
-    body.appendChild(h("div", { class: "ennu-row ennu-toolbar" },
-      h("button", { class: "btn btn-secondary btn-sm", onclick: loadQueue }, "Aktualisieren"),
-      h("button", { class: "btn btn-primary btn-sm", onclick: function () {
-        guarded(async function () { var r = await op({ mode: "start_queue" }); setMessage("ok", "Warteschlange gestartet (Job " + r.job_id + ")"); loadQueue(); });
-      } }, "Warteschlange starten"),
-      h("button", { class: "btn btn-secondary btn-sm", onclick: function () {
-        guarded(async function () { await op({ mode: "queue_retry" }); loadQueue(); });
-      } }, "Fehlgeschlagene wiederholen"),
-      h("button", { class: "btn btn-secondary btn-sm", onclick: function () {
-        guarded(async function () { await op({ mode: "queue_delete", statuses: ["done"] }); loadQueue(); });
-      } }, "Fertige entfernen")));
     var q = S.queue || [];
-    if (!q.length) { body.appendChild(h("p", { text: "Warteschlange ist leer." })); return; }
-    body.appendChild(h("table", { class: "table table-sm ennu-table" },
-      h("thead", null, h("tr", null, ["#", "Seite", "Titel", "Dateien", "Status", "Info", "Geändert", ""].map(function (t) { return h("th", { text: t }); }))),
-      h("tbody", null, q.map(function (e) {
-        return h("tr", null,
-          h("td", { text: e.id }),
-          h("td", { text: e.site }),
-          h("td", null, h("a", { href: e.source_url, target: "_blank", rel: "noreferrer", text: e.title || e.source_url })),
-          h("td", { text: e.lazy ? "?" : e.files }),
-          h("td", null, h("span", { class: "ennu-badge ennu-q-" + e.status, text: STATUS_DE[e.status] || e.status })),
-          h("td", { class: "ennu-small", text: e.message || "" }),
-          h("td", { class: "ennu-small", text: fmtTime(e.updated_at) }),
-          h("td", null,
-            e.status === "failed" ? h("button", { class: "btn btn-sm btn-link", onclick: function () {
-              guarded(async function () { await op({ mode: "queue_retry", id: e.id }); loadQueue(); });
+    var active = q.filter(function (e) { return e.status !== "done" && e.status !== "failed"; });
+    var rest = q.filter(function (e) { return e.status === "done" || e.status === "failed"; });
+    var failed = rest.filter(function (e) { return e.status === "failed"; }).length;
+    body.appendChild(h("div", { class: "ennu-toolbar" },
+      h("div", { class: "ennu-selection-count" }, h("span", { class: "ennu-selection-dot" + (active.length ? " is-live" : "") }),
+        active.length ? plural(active.length, "aktiver Import", "aktive Importe") : "Keine aktiven Importe"),
+      h("div", { class: "ennu-toolbar-actions" },
+        h("button", { class: "btn btn-secondary btn-sm", onclick: loadQueue }, "↻ Aktualisieren"),
+        h("button", { class: "btn btn-secondary btn-sm", title: "Wartende Einträge jetzt als Stash-Task starten", onclick: function () {
+          guarded(async function () { var r = await op({ mode: "start_queue" }); S.message = { kind: "ok", text: "Warteschlange gestartet (Job " + r.job_id + ")" }; await loadQueue(); });
+        } }, "▶ Wartende starten"),
+        failed ? h("button", { class: "btn btn-secondary btn-sm", onclick: function () {
+          guarded(async function () { await op({ mode: "queue_retry" }); await loadQueue(); });
+        } }, "↻ Fehlgeschlagene wiederholen (" + failed + ")") : null,
+        rest.length ? h("button", { class: "btn btn-secondary btn-sm", onclick: function () {
+          guarded(async function () { await op({ mode: "queue_delete", statuses: ["done"] }); await loadQueue(); });
+        } }, "Fertige entfernen") : null)));
+    if (!q.length) {
+      body.appendChild(emptyState("⇣", "Warteschlange ist leer", "Importe erscheinen hier mit Live-Fortschritt, sobald du im Tab 'Durchsuchen & Importieren' etwas importierst.",
+        h("button", { class: "btn btn-primary", onclick: function () { switchTab("browse"); } }, "Zum Import")));
+      return;
+    }
+    if (active.length) body.appendChild(h("div", { class: "ennu-progress-list" }, active.map(progressCard)));
+    if (rest.length) {
+      body.appendChild(h("h3", { class: "ennu-subheading", text: "Verlauf" }));
+      body.appendChild(h("div", { class: "ennu-history" }, rest.map(function (e) {
+        return h("div", { class: "ennu-history-row ennu-history-" + e.status },
+          h("span", { class: "ennu-badge ennu-q-" + e.status, text: STATUS_DE[e.status] || e.status }),
+          h("div", { class: "ennu-history-main" },
+            h("a", { href: e.source_url.split("#")[0], target: "_blank", rel: "noreferrer", text: e.title || e.source_url }),
+            h("small", { text: (e.site === "nudostar" ? "NudoStar" : "erome") + " · " + (e.lazy ? "?" : plural(e.files, "Datei", "Dateien")) + (e.message ? " · " + e.message : "") })),
+          h("small", { class: "ennu-history-time", text: fmtTime(e.updated_at) }),
+          h("div", { class: "ennu-history-actions" },
+            e.status === "failed" ? h("button", { class: "ennu-icon-button", title: "Wiederholen", onclick: function () {
+              guarded(async function () { await op({ mode: "queue_retry", id: e.id }); await loadQueue(); });
             } }, "↻") : null,
-            h("button", { class: "btn btn-sm btn-link", onclick: function () {
-              guarded(async function () { await op({ mode: "queue_delete", id: e.id }); loadQueue(); });
-            } }, "✕")));
-      }))));
+            h("button", { class: "ennu-icon-button", title: "Entfernen", onclick: function () {
+              guarded(async function () { await op({ mode: "queue_delete", id: e.id }); await loadQueue(); });
+            } }, "×")));
+      })));
+    }
   }
 
   // -------------------------------------------------------------- watch
@@ -459,26 +1210,36 @@
   }
 
   function renderWatch(body) {
+    var all = S.watch || [];
+    var withNew = all.filter(function (e) { return e.new_count > 0; }).length;
     var site = h("select", { class: "form-control ennu-select" },
       h("option", { value: "nudostar", text: "NudoStar Model" }), h("option", { value: "erome", text: "erome User / Album" }));
     var key = h("input", { class: "form-control", placeholder: "Name, Slug oder URL" });
     var folder = h("input", { class: "form-control", placeholder: "Unterordner (optional)" });
-    body.appendChild(h("div", { class: "ennu-row ennu-toolbar" }, site, key, folder,
-      h("button", { class: "btn btn-secondary", onclick: function () {
-        if (!key.value.trim()) return;
-        guarded(async function () {
-          await op({ mode: "watch_add", site: site.value, key: key.value.trim(), folder: folder.value.trim() || null });
-          key.value = ""; folder.value = ""; await loadWatch();
-        });
-      } }, "Hinzufügen"),
-      h("button", { class: "btn btn-secondary", title: "Zählt pro Eintrag Bilder/Alben und wie viele davon schon importiert sind. Lädt nichts herunter.",
-        onclick: function () {
-          guarded(async function () { var r = await op({ mode: "watch_run" }); setMessage("ok", "Zählen läuft als Stash-Task (Job " + r.job_id + "). Danach 'Aktualisieren' klicken."); });
-        } }, "Zahlen aktualisieren"),
-      h("button", { class: "btn btn-secondary", onclick: loadWatch }, "Aktualisieren")));
+    body.appendChild(h("div", { class: "ennu-panel" },
+      h("div", { class: "ennu-panel-head" },
+        h("div", null, h("div", { class: "ennu-eyebrow", text: "Meine Liste" }),
+          h("h3", { text: all.length + " Einträge" + (withNew ? " · " + withNew + " mit neuen Inhalten" : "") }),
+          h("small", { text: "Name anklicken → Vorschau öffnen, auswählen, Metadaten prüfen, importieren. Hier wird nichts automatisch heruntergeladen." })),
+        h("div", { class: "ennu-toolbar-actions" },
+          h("button", { class: "btn btn-secondary", title: "Zählt pro Eintrag Bilder/Alben und wie viele davon schon importiert sind. Lädt nichts herunter.",
+            onclick: function () {
+              guarded(async function () { var r = await op({ mode: "watch_run" }); S.message = { kind: "ok", text: "Zählen läuft als Stash-Task (Job " + r.job_id + "). Danach 'Aktualisieren' klicken." }; });
+            } }, "Σ Zahlen aktualisieren"),
+          h("button", { class: "btn btn-secondary", onclick: loadWatch }, "↻ Aktualisieren"))),
+      h("div", { class: "ennu-form-row" }, site, key, folder,
+        h("button", { class: "btn btn-primary", onclick: function () {
+          if (!key.value.trim()) return;
+          guarded(async function () {
+            await op({ mode: "watch_add", site: site.value, key: key.value.trim(), folder: folder.value.trim() || null });
+            key.value = ""; folder.value = ""; await loadWatch();
+          });
+        } }, "+ Hinzufügen"))));
 
-    var all = S.watch || [];
-    if (!all.length) { body.appendChild(h("p", { text: "Liste ist leer. Tipp: Tab Migration → alte accounts_v2.db oder Firefox-Lesezeichen hochladen." })); return; }
+    if (!all.length) {
+      body.appendChild(emptyState("★", "Liste ist leer", "Tipp: Tab 'Migration & Einstellungen' → alte accounts_v2.db oder Firefox-Lesezeichen hochladen."));
+      return;
+    }
     var filterText = (S.watchFilter || "").toLowerCase();
     var siteFilter = S.watchSite || "";
     var w = all.filter(function (e) {
@@ -488,7 +1249,7 @@
     });
     if (S.watchSort === "new") w.sort(function (a, b) { return (b.new_count || 0) - (a.new_count || 0); });
     else if (S.watchSort === "checked") w.sort(function (a, b) { return (b.last_checked || 0) - (a.last_checked || 0); });
-    var filter = h("input", { class: "form-control ennu-map-input", placeholder: "Suchen … (Enter)", value: S.watchFilter || "",
+    var filter = h("input", { class: "ennu-search-input", placeholder: "In der Liste suchen … (Enter)", value: S.watchFilter || "",
       onkeydown: function (ev) { if (ev.key === "Enter") { S.watchFilter = filter.value; render(); } } });
     var siteSel = h("select", { class: "form-control ennu-select", onchange: function () { S.watchSite = siteSel.value; render(); } },
       h("option", { value: "", text: "alle Seiten" }), Object.keys(SITE_LABEL).map(function (k) { return h("option", { value: k, text: SITE_LABEL[k] }); }));
@@ -497,12 +1258,14 @@
       h("option", { value: "", text: "Sortierung: Name" }), h("option", { value: "new", text: "Sortierung: meiste neue" }),
       h("option", { value: "checked", text: "Sortierung: zuletzt gezählt" }));
     sortSel.value = S.watchSort || "";
-    body.appendChild(h("div", { class: "ennu-row" }, filter, siteSel, sortSel,
-      h("label", { class: "ennu-small" }, h("input", { type: "checkbox", checked: !!S.watchOnlyNew, onchange: function (ev) { S.watchOnlyNew = ev.target.checked; render(); } }), " nur mit neuen"),
-      h("span", { class: "ennu-small", text: all.length + " Einträge" + (w.length !== all.length ? ", " + w.length + " passend" : "") + (w.length > 300 ? " (300 angezeigt)" : "") })));
-    body.appendChild(h("p", { class: "ennu-small", text: "Name anklicken → Vorschau öffnen, Bilder auswählen, Metadaten prüfen, importieren. Hier wird nichts automatisch heruntergeladen. 'Zahlen aktualisieren' zählt nur (pro Lauf die am längsten ungezählten Einträge, Einstellung 'Watchlist entries per run'); ↻ zählt einen einzelnen Eintrag sofort." }));
+    body.appendChild(h("div", { class: "ennu-toolbar" },
+      h("div", { class: "ennu-search-shell ennu-search-shell-sm" }, h("span", { class: "ennu-search-icon", text: "⌕" }), filter),
+      siteSel, sortSel,
+      h("label", { class: "ennu-filter" + (S.watchOnlyNew ? " is-active" : "") },
+        h("input", { type: "checkbox", checked: !!S.watchOnlyNew, onchange: function (ev) { S.watchOnlyNew = ev.target.checked; render(); } }), " nur mit neuen"),
+      h("span", { class: "ennu-small ennu-muted", text: (w.length !== all.length ? w.length + " passend" : "") + (w.length > 300 ? " (300 angezeigt)" : "") })));
     w = w.slice(0, 300);
-    body.appendChild(h("table", { class: "table table-sm ennu-table" },
+    body.appendChild(h("div", { class: "ennu-table-card" }, h("table", { class: "table table-sm ennu-table" },
       h("thead", null, h("tr", null, ["Aktiv", "Art", "Name", "Ordner", "Importiert", "Neu", "Gezählt", ""].map(function (t) { return h("th", { text: t }); }))),
       h("tbody", null, w.map(function (e) {
         var url = entryUrl(e);
@@ -511,25 +1274,25 @@
           h("td", null, h("input", { type: "checkbox", checked: !!e.enabled, onchange: function (ev) {
             op({ mode: "watch_set", site: e.site, key: e.key, enabled: ev.target.checked }).then(loadWatch);
           } })),
-          h("td", { class: "ennu-small", text: SITE_LABEL[e.site] || e.site }),
-          h("td", null, h("a", { href: "#", onclick: function (ev) { ev.preventDefault(); S.tab = "browse"; openInput(url); }, text: e.label || e.key }),
-            " ", h("a", { href: url, target: "_blank", rel: "noreferrer", text: "↗" }),
-            e.site === "nudostar" && e.last_num ? h("div", { class: "ennu-small", text: "alter Scraper: bis #" + e.last_num }) : null),
+          h("td", null, h("span", { class: "ennu-chip", text: SITE_LABEL[e.site] || e.site })),
+          h("td", null, h("a", { href: "#", class: "ennu-strong-link", onclick: function (ev) { ev.preventDefault(); S.tab = "browse"; openInput(url); }, text: e.label || e.key }),
+            " ", h("a", { class: "ennu-ext", href: url, target: "_blank", rel: "noreferrer", text: "↗" }),
+            e.site === "nudostar" && e.last_num ? h("div", { class: "ennu-small ennu-muted", text: "alter Scraper: bis #" + e.last_num }) : null),
           h("td", { class: "ennu-small", text: e.site === "nudostar" ? e.folder : "" }),
           h("td", { text: counted ? e.imported_count + " / " + e.total_count : "-" }),
           h("td", null, (e.last_result || "").indexOf("Fehler") === 0
             ? h("span", { class: "ennu-badge ennu-q-failed", title: e.last_result, text: "Fehler" })
             : counted ? h("span", { class: "ennu-badge " + (e.new_count ? "ennu-st-missing" : "ennu-ok"), text: String(e.new_count) }) : "?"),
           h("td", { class: "ennu-small", title: e.last_result || "", text: fmtTime(e.last_checked) }),
-          h("td", null,
-            h("button", { class: "btn btn-sm btn-link", title: "jetzt zählen (lädt nichts herunter)", onclick: function () {
-              guarded(async function () { var r = await op({ mode: "watch_check_now", only: [{ site: e.site, key: e.key }] }); await loadWatch(); setMessage("ok", (e.label || e.key) + ": " + ((r.results[0] || {}).result || "")); });
+          h("td", { class: "ennu-nowrap" },
+            h("button", { class: "ennu-icon-button", title: "jetzt zählen (lädt nichts herunter)", onclick: function () {
+              guarded(async function () { var r = await op({ mode: "watch_check_now", only: [{ site: e.site, key: e.key }] }); await loadWatch(); S.message = { kind: "ok", text: (e.label || e.key) + ": " + ((r.results[0] || {}).result || "") }; });
             } }, "↻"),
-            h("button", { class: "btn btn-sm btn-link", title: "entfernen", onclick: function () {
+            h("button", { class: "ennu-icon-button", title: "entfernen", onclick: function () {
               if (!confirm((e.label || e.key) + " aus der Liste entfernen?")) return;
               guarded(async function () { await op({ mode: "watch_remove", site: e.site, key: e.key }); await loadWatch(); });
-            } }, "✕")));
-      }))));
+            } }, "×")));
+      })))));
   }
 
   // ------------------------------------------------------------ migrate
@@ -543,80 +1306,90 @@
 
   function renderMigrate(body) {
     var file = h("input", { type: "file", class: "form-control-file", accept: ".db,.sqlite,.html,.htm,.json,.txt" });
-    body.appendChild(h("h3", { text: "Alte Daten übernehmen" }));
-    body.appendChild(h("p", { class: "ennu-small", html:
-      "Unterstützt: <b>accounts_v2.db</b> / accounts.db (alter NudoStar-Scraper), Firefox-Lesezeichen-Export " +
-      "(<i>Lesezeichen verwalten → Importieren und Sichern → Lesezeichen nach HTML exportieren</i> oder <i>Sichern…</i> als .json), " +
-      "Firefox <b>places.sqlite</b> (bei geschlossenem Firefox kopieren) oder eine Textdatei mit URLs." }));
-    body.appendChild(h("div", { class: "ennu-row" }, file,
-      h("button", { class: "btn btn-secondary", onclick: function () {
-        var f = file.files && file.files[0];
-        if (!f) return;
-        if (f.size > 40 * 1024 * 1024) { setMessage("error", "Datei zu groß (>40 MB). Bitte den Lesezeichen-Export statt places.sqlite verwenden."); return; }
-        var reader = new FileReader();
-        reader.onload = function () {
-          var b64 = String(reader.result).split(",")[1] || "";
-          guarded(async function () { S.migration = await op({ mode: "migrate_analyze", filename: f.name, data: b64 }); });
-        };
-        reader.readAsDataURL(f);
-      } }, "Analysieren")));
+    var panel = h("div", { class: "ennu-panel" },
+      h("div", { class: "ennu-panel-head" }, h("div", null,
+        h("div", { class: "ennu-eyebrow", text: "Migration" }),
+        h("h3", { text: "Alte Daten übernehmen" }),
+        h("small", { html:
+          "Unterstützt: <b>accounts_v2.db</b> / accounts.db (alter NudoStar-Scraper), Firefox-Lesezeichen-Export " +
+          "(<i>Lesezeichen verwalten → Importieren und Sichern → Lesezeichen nach HTML exportieren</i> oder <i>Sichern…</i> als .json), " +
+          "Firefox <b>places.sqlite</b> (bei geschlossenem Firefox kopieren) oder eine Textdatei mit URLs." }))),
+      h("div", { class: "ennu-form-row" }, file,
+        h("button", { class: "btn btn-primary", onclick: function () {
+          var f = file.files && file.files[0];
+          if (!f) return;
+          if (f.size > 40 * 1024 * 1024) { setMessage("error", "Datei zu groß (>40 MB). Bitte den Lesezeichen-Export statt places.sqlite verwenden."); return; }
+          var reader = new FileReader();
+          reader.onload = function () {
+            var b64 = String(reader.result).split(",")[1] || "";
+            guarded(async function () { S.migration = await op({ mode: "migrate_analyze", filename: f.name, data: b64 }); });
+          };
+          reader.readAsDataURL(f);
+        } }, "Analysieren")));
+    body.appendChild(panel);
 
     var m = S.migration;
     if (m) {
       var opts = { onlyNew: false, watchModels: true, watchUsers: true, albums: true };
-      function cb(k, label) {
-        return h("label", { class: "ennu-small ennu-block" },
-          h("input", { type: "checkbox", checked: opts[k], onchange: function (ev) { opts[k] = ev.target.checked; } }), " " + label);
-      }
+      var cb = function (k, label) {
+        return h("label", { class: "ennu-option-card" },
+          h("input", { type: "checkbox", checked: opts[k], onchange: function (ev) { opts[k] = ev.target.checked; } }), h("div", null, h("strong", { text: label })));
+      };
       var fromDb = m.nudostar.filter(function (n) { return n.source === "accounts-db"; }).length;
-      body.appendChild(h("div", { class: "ennu-migration" },
-        h("b", { text: "Erkannt (" + m.kind + "): " }),
-        m.nudostar.length + " NudoStar-Models (" + fromDb + " aus DB mit Download-Stand), " +
-        m.erome_users.length + " erome-User, " + m.erome_albums.length + " erome-Alben",
+      panel.appendChild(h("div", { class: "ennu-migration" },
+        h("div", { class: "ennu-facts" },
+          h("span", { class: "ennu-chip", text: "Erkannt: " + m.kind }),
+          h("span", { class: "ennu-chip ennu-chip-accent", text: m.nudostar.length + " NudoStar-Models (" + fromDb + " aus DB)" }),
+          h("span", { class: "ennu-chip", text: m.erome_users.length + " erome-User" }),
+          h("span", { class: "ennu-chip", text: m.erome_albums.length + " erome-Alben" })),
         h("details", null, h("summary", { text: "Liste anzeigen" }),
           h("div", { class: "ennu-small ennu-list" },
             m.nudostar.length > 500 ? h("div", { text: "(nur die ersten 500 NudoStar-Einträge angezeigt)" }) : null,
             m.nudostar.slice(0, 500).map(function (n) { return h("div", { text: "nudostar: " + n.slug + (n.folder !== n.slug ? " → " + n.folder : "") + (n.num ? " (bis #" + n.num + ")" : "") }); }),
             m.erome_users.map(function (u) { return h("div", { text: "erome user: " + u }); }),
             m.erome_albums.map(function (a) { return h("div", { text: "erome album: " + a }); }))),
-        h("p", { class: "ennu-small", text: "Es wird nur in deine Liste übernommen - heruntergeladen wird nichts. NudoStar: alle Bilder, die noch nicht in Stash importiert sind, gelten als neu (also ab #1); der Stand des alten Scrapers wird nur als Info gespeichert." }),
-        cb("watchModels", "NudoStar-Models in meine Liste"),
-        cb("watchUsers", "erome-User in meine Liste"),
-        cb("albums", "erome-Alben in meine Liste"),
-        cb("onlyNew", "erome-User: vorhandene Alben als bekannt markieren (nur künftige zählen als neu)"),
+        h("p", { class: "ennu-small ennu-muted", text: "Es wird nur in deine Liste übernommen - heruntergeladen wird nichts. NudoStar: alle Bilder, die noch nicht in Stash importiert sind, gelten als neu (also ab #1); der Stand des alten Scrapers wird nur als Info gespeichert." }),
+        h("div", { class: "ennu-option-grid" },
+          cb("watchModels", "NudoStar-Models in meine Liste"),
+          cb("watchUsers", "erome-User in meine Liste"),
+          cb("albums", "erome-Alben in meine Liste"),
+          cb("onlyNew", "erome-User: vorhandene Alben als bekannt markieren (nur künftige zählen als neu)")),
         h("button", { class: "btn btn-primary", onclick: function () {
           guarded(async function () {
             var st = await op({ mode: "migrate_apply", options: opts });
             S.migration = null;
-            setMessage("ok", "Übernommen: " + st.nudostar_added + " Models neu, " + st.nudostar_updated + " aktualisiert, " +
-              st.erome_users_added + " erome-User, " + st.erome_albums_added + " erome-Alben, " + st.skipped + " schon vorhanden. Weiter im Tab 'Meine Liste'.");
+            S.message = { kind: "ok", text: "Übernommen: " + st.nudostar_added + " Models neu, " + st.nudostar_updated + " aktualisiert, " +
+              st.erome_users_added + " erome-User, " + st.erome_albums_added + " erome-Alben, " + st.skipped + " schon vorhanden. Weiter im Tab 'Meine Liste'." };
           });
         } }, "Übernehmen")));
     }
 
     var env = S.env;
-    body.appendChild(h("h3", { text: "Status" }));
     if (env) {
-      body.appendChild(h("table", { class: "table table-sm ennu-table ennu-kv" }, h("tbody", null,
-        [["Version", env.version], ["Bilder-Ordner", env.imagePath || "(nicht gesetzt)"], ["Video-Ordner", env.videoPath || "(nicht gesetzt)"],
-         ["erome-Uploader als", env.uploaderAs], ["Import-Markierungs-Tag", env.markerTag || "(keiner)"],
-         ["Unbekannte Tags automatisch anlegen (nur Massen-Download-Task)", env.autoCreateTags ? "ja" : "nein"],
-         ["erome-Videos überspringen", env.skipVideos ? "ja" : "nein"],
-         ["Daten-Ordner", env.dataDir], ["Importierte Dateien", env.history], ["Meine Liste", env.watchlist],
-         ["Warteschlange", JSON.stringify(env.queue)]].map(function (kv) {
-          return h("tr", null, h("th", { text: kv[0] }), h("td", { text: String(kv[1]) }));
-        }))));
+      body.appendChild(h("div", { class: "ennu-panel" },
+        h("div", { class: "ennu-panel-head" }, h("div", null, h("div", { class: "ennu-eyebrow", text: "Status" }), h("h3", { text: "Einstellungen & Daten" }),
+          h("small", { text: "Ändern unter Einstellungen → Plugins → Erome & NudoStar Importer." }))),
+        h("div", { class: "ennu-kv-grid" },
+          [["Version", env.version], ["Bilder-Ordner", env.imagePath || "(nicht gesetzt)"], ["Video-Ordner", env.videoPath || "(nicht gesetzt)"],
+           ["erome-Uploader als", env.uploaderAs], ["Import-Markierungs-Tag", env.markerTag || "(keiner)"],
+           ["Unbekannte Tags automatisch anlegen (nur Massen-Download-Task)", env.autoCreateTags ? "ja" : "nein"],
+           ["erome-Videos überspringen", env.skipVideos ? "ja" : "nein"],
+           ["Daten-Ordner", env.dataDir], ["Importierte Dateien", env.history], ["Meine Liste", env.watchlist],
+           ["Warteschlange", Object.keys(env.queue || {}).map(function (k) { return (STATUS_DE[k] || k) + ": " + env.queue[k]; }).join(", ") || "leer"]].map(function (kv) {
+            return h("div", { class: "ennu-kv" }, h("small", { text: kv[0] }), h("strong", { text: String(kv[1]) }));
+          }))));
     }
-    body.appendChild(h("h3", { text: "Gespeicherte Mappings" }));
     var maps = S.mappings || [];
-    if (!maps.length) body.appendChild(h("p", { class: "ennu-small", text: "Noch keine. Mappings entstehen in der Metadaten-Prüfung (\"mappen auf\" oder \"immer ignorieren\")." }));
-    else body.appendChild(h("table", { class: "table table-sm ennu-table" }, h("tbody", null, maps.map(function (mp) {
-      return h("tr", null, h("td", { text: mp.kind }), h("td", { text: mp.source }),
-        h("td", { text: mp.ignore ? "ignorieren" : "→ " + mp.target_name }),
-        h("td", null, h("button", { class: "btn btn-sm btn-link", onclick: function () {
-          guarded(async function () { await op({ mode: "mapping_delete", kind: mp.kind, source: mp.source }); await loadMappings(); });
-        } }, "✕")));
-    }))));
+    body.appendChild(h("div", { class: "ennu-panel" },
+      h("div", { class: "ennu-panel-head" }, h("div", null, h("div", { class: "ennu-eyebrow", text: "Mappings" }), h("h3", { text: "Gespeicherte Zuordnungen (" + maps.length + ")" }))),
+      !maps.length ? h("p", { class: "ennu-small ennu-muted", text: "Noch keine. Mappings entstehen in der Metadaten-Prüfung (\"in Stash suchen und mappen\" oder \"immer ignorieren\")." })
+        : h("div", { class: "ennu-table-card" }, h("table", { class: "table table-sm ennu-table" }, h("tbody", null, maps.map(function (mp) {
+          return h("tr", null, h("td", null, h("span", { class: "ennu-chip", text: mp.kind })), h("td", { text: mp.source }),
+            h("td", { text: mp.ignore ? "ignorieren" : "→ " + mp.target_name }),
+            h("td", { class: "ennu-nowrap" }, h("button", { class: "ennu-icon-button", title: "Mapping löschen", onclick: function () {
+              guarded(async function () { await op({ mode: "mapping_delete", kind: mp.kind, source: mp.source }); await loadMappings(); });
+            } }, "×")));
+        }))))));
   }
 
   // ------------------------------------------------------------- mount
@@ -625,6 +1398,8 @@
     render();
     op({ mode: "env" }).then(function (env) { S.env = env; render(); })
       .catch(function (e) { S.message = { kind: "error", text: "Plugin-Backend nicht erreichbar: " + e.message }; render(); });
+    // queue state for the "import running" badge in the header
+    if (S.tab !== "queue") op({ mode: "queue_list" }).then(function (q) { S.queue = q; render(); }).catch(function () { /* badge only */ });
     onTab();
   }
 
@@ -636,7 +1411,7 @@
       var ref = React.useRef(null);
       React.useEffect(function () {
         if (ref.current) mount(ref.current);
-        return function () { root = null; clearTimeout(S.queueTimer); };
+        return function () { root = null; clearTimeout(S.queueTimer); closeSpotlight(true); };
       }, []);
       return React.createElement("div", { ref: ref, className: "ennu-root" });
     }

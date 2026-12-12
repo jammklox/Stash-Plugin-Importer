@@ -20,7 +20,7 @@ from sites import SiteError, erome, nudostar  # noqa: E402
 from stash_api import Stash, StashError  # noqa: E402
 from store import Store, default_data_dir  # noqa: E402
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 CHECK_TASK = "Check watchlist"
 
 
@@ -81,7 +81,8 @@ def handle(mode, args, stash, store, config, data_dir):
         reviewed = args["reviewed"]
         importer.remember_mappings(store, reviewed)
         payload = importer.build_payload(config, site, info, items, reviewed,
-                                         organized=args.get("organized"))
+                                         organized=args.get("organized"),
+                                         exclude=args.get("exclude"))
         # unique queue key per manual import (several partial imports of one model/album)
         source = "%s#manual-%d" % (payload["source_url"], int(time.time() * 1000))
         entry_id = store.enqueue(site, source, payload["title"], payload)
@@ -104,6 +105,8 @@ def handle(mode, args, stash, store, config, data_dir):
             p = r.pop("payload")
             r["files"] = len(p.get("items") or [])
             r["lazy"] = bool(p.get("lazy"))
+            r["errors"] = len(p.get("errors") or [])
+            r["excluded"] = len(p.get("exclude") or {})
         return rows
 
     if mode == "queue_delete":
