@@ -91,6 +91,7 @@ Notes from building the plugins in this repo against **Stash v0.32**. Where a no
   - Kill Edge with `taskkill /T` (plain `terminate()` leaves child processes behind).
 - **Test images:** the public-domain astronaut photo from scikit-image (`v0.22.0/skimage/data/astronaut.png`) has a clear face. Use a "blur FACE_FEMALE" preset to check censoring without explicit material.
 - **Clean up afterwards:** units, `/var/lib/<name>`, the test folder.
+  - `pkill -f "<pattern>"` inside `wsl.exe -- bash -c '…'` also matches that bash (its command line contains the pattern) and kills it, so later commands in the same string never run. Stop the process in its own call, or use `pkill -f "^./stash"`.
 
 ## Repo and release workflow
 
