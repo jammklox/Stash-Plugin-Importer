@@ -210,7 +210,26 @@ def preview_url(stash, store, config, url_or_name, page=1):
 
 
 # ==================================================================== queue
-def build_payload(config, site, info, items, reviewed, organized=False, watch=None):
+def clean_exclude(exclude, items):
+    """Per-file exclusions from the review: {item_key: {"performers": [names],
+    "tags": [names]}}. Keeps only selected items and non-empty lists."""
+    keys = {i["key"] for i in items}
+    out = {}
+    for key, ex in (exclude or {}).items():
+        if key not in keys or not isinstance(ex, dict):
+            continue
+        entry = {}
+        for kind in ("performers", "tags"):
+            names = [str(n) for n in (ex.get(kind) or []) if str(n)]
+            if names:
+                entry[kind] = sorted(set(names))
+        if entry:
+            out[key] = entry
+    return out
+
+
+def build_payload(config, site, info, items, reviewed, organized=False, watch=None,
+                  exclude=None):
     if site == "erome":
         rel = folder_rel("erome", info)
         source_url = info["page_url"]
@@ -233,6 +252,7 @@ def build_payload(config, site, info, items, reviewed, organized=False, watch=No
         "organized": bool(organized),
         "folder_rel": rel,
         "items": [{k: i.get(k) for k in keep} for i in items],
+        "exclude": clean_exclude(exclude, items),
         "watch": watch,
     }
 
@@ -255,6 +275,78 @@ def _expand_lazy(stash, store, config, client, payload):
 
 
 # ================================================================= process
+def _mb(n):
+    return "%.1f MB" % ((n or 0) / 1048576.0)
+
+
+class _Progress:
+    """Live progress of one queue entry: written to the DB for the UI (every ~1.5 s)
+    and logged for large files (every 25 %), so long video downloads never look hung."""
+
+    BIG = 20 * 1048576
+
+    def __init__(self, store, entry_id, files):
+        self.store = store
+        self.entry_id = entry_id
+        self.state = {"files": files, "file": 0, "name": "", "bytes": 0, "size": None,
+                      "done_bytes": 0, "speed": 0.0, "started": time.time(),
+                      "errors": 0, "skipped": 0}
+        self.errors = 0
+        self._last_write = 0.0
+        self._last_plog = 0.0
+        self._logged_quarter = 0
+        self._file_started = time.time()
+
+    def start_file(self, index, name):
+        self.state.update(file=index, name=name, bytes=0, size=None)
+        self._file_started = time.time()
+        self._logged_quarter = 0
+        self.flush()
+
+    def update(self, written, size):
+        self.state["bytes"] = written
+        self.state["size"] = size
+        elapsed = max(time.time() - self._file_started, 0.001)
+        self.state["speed"] = written / elapsed
+        if size and size >= self.BIG:
+            quarter = int(written * 4 / size)
+            if 0 < quarter < 4 and quarter > self._logged_quarter:
+                self._logged_quarter = quarter
+                plog.info("%s: %d%% (%s von %s, %s/s)" % (
+                    self.state["name"], quarter * 25, _mb(written), _mb(size),
+                    _mb(self.state["speed"])))
+        self.flush()
+
+    def finish_file(self, size, downloaded):
+        self.state["done_bytes"] += size
+        if not downloaded:
+            self.state["skipped"] += 1
+        elif size >= self.BIG:
+            elapsed = max(time.time() - self._file_started, 0.001)
+            plog.info("%s: fertig (%s in %ds)" % (self.state["name"], _mb(size), elapsed))
+        self.state.update(bytes=size, size=size)
+        self.flush()
+
+    def flush(self, force=False):
+        now = time.time()
+        if not force and now - self._last_write < 1.5:
+            return
+        self._last_write = now
+        self.state["errors"] = self.errors
+        self.state["updated"] = now
+        try:
+            self.store.set_progress(self.entry_id, self.state)
+        except Exception:  # progress is cosmetic - never break a download for it
+            pass
+
+
+def plog_throttled(meter, value):
+    now = time.time()
+    if now - meter._last_plog >= 1.0:
+        meter._last_plog = now
+        plog.progress(value)
+
+
 def process_queue(stash, store, config, entry_ids=None):
     """Download every pending entry, then queue a scan + the finalize task."""
     config.require()
@@ -291,19 +383,32 @@ def process_queue(stash, store, config, entry_ids=None):
         store.update_queue(entry["id"], "downloading", message="")
         errors = []
         files = []
-        plog.info("Downloading %d file(s): %s" % (len(payload["items"]), entry["title"]))
-        for item in payload["items"]:
+        count = len(payload["items"])
+        plog.info("Downloading %d file(s): %s" % (count, entry["title"]))
+        meter = _Progress(store, entry["id"], count)
+        for index, item in enumerate(payload["items"]):
             folder = vid_dir if item["kind"] == "video" else img_dir
             dest = os.path.join(folder, item["filename"])
+            meter.start_file(index, item["filename"])
+
+            def on_chunk(written, size, _done=done):
+                frac = (written / size) if size else 0.0
+                meter.update(written, size)
+                plog_throttled(meter, (_done + min(frac, 1.0)) / total * 0.95)
+
             try:
-                result = client.download(item["url"], dest, referer=item.get("referer"))
+                result = client.download(item["url"], dest, referer=item.get("referer"),
+                                         progress=on_chunk)
                 files.append({"key": item["key"], "path": dest, "kind": item["kind"],
                               "page_url": item.get("page_url"), "new": result["downloaded"]})
+                meter.finish_file(result.get("size") or 0, result["downloaded"])
             except Exception as exc:  # site error, disk full, permissions ... - keep going
                 errors.append("%s: %s" % (item["filename"], exc))
                 plog.warning("%s: %s" % (item["filename"], exc))
+                meter.errors += 1
             done += 1
             plog.progress(done / total * 0.95)
+        meter.flush(force=True)
         payload["files"] = files
         payload["errors"] = errors
         if not files:
@@ -394,12 +499,27 @@ def finalize_entry(stash, store, config, entry):
     payload = entry["payload"]
     site = payload["site"]
     perf_extra = {"urls": [payload["source_url"]]} if site == "nudostar" else {}
-    performer_ids = [i for i in (_resolve(stash, "performer", p, perf_extra)
-                                 for p in payload["performers"]) if i]
+    # (source name, stash id) pairs, so per-file exclusions can drop single entries
+    performer_pairs = [(p["name"], i) for p, i in
+                       ((p, _resolve(stash, "performer", p, perf_extra))
+                        for p in payload["performers"]) if i]
     studio_extra = {"url": erome.user_url(payload["studio"]["name"])} \
         if site == "erome" and payload.get("studio") else {}
     studio_id = _resolve(stash, "studio", payload.get("studio"), studio_extra)
-    tag_ids = [i for i in (_resolve(stash, "tag", t) for t in payload["tags"]) if i]
+    tag_pairs = [(t["name"], i, bool(t.get("marker"))) for t, i in
+                 ((t, _resolve(stash, "tag", t)) for t in payload["tags"]) if i]
+    performer_ids = [i for _, i in performer_pairs]
+    tag_ids = [i for _, i, _ in tag_pairs]
+    exclude = payload.get("exclude") or {}
+
+    def file_ids(key):
+        """Performer/tag ids for one file: everything minus its exclusions.
+        The marker tag is never excluded."""
+        ex = exclude.get(key) or {}
+        no_perf = set(ex.get("performers") or [])
+        no_tag = set(ex.get("tags") or [])
+        return ([i for n, i in performer_pairs if n not in no_perf],
+                [i for n, i, marker in tag_pairs if marker or n not in no_tag])
 
     files = payload.get("files") or []
     image_files = {os.path.normpath(f["path"]): f for f in files if f["kind"] == "image"}
@@ -460,13 +580,18 @@ def finalize_entry(stash, store, config, entry):
     by_path = {}
     for f in files:
         by_path[os.path.normpath(f["path"])] = f
+    def file_of(obj):
+        return next((by_path[p] for p in _paths(obj) if p in by_path), {})
+
     for n, img in enumerate(images, 1):
-        page_url = next((by_path[p]["page_url"] for p in _paths(img) if p in by_path), None)
+        f = file_of(img)
+        page_url = f.get("page_url")
+        img_perf, img_tags = file_ids(f.get("key"))
         upd = {
             "id": img["id"],
             "urls": _merge(img.get("urls") or [], [page_url] if page_url else []),
-            "performer_ids": _merge(_ids(img.get("performers")), performer_ids),
-            "tag_ids": _merge(_ids(img.get("tags")), tag_ids),
+            "performer_ids": _merge(_ids(img.get("performers")), img_perf),
+            "tag_ids": _merge(_ids(img.get("tags")), img_tags),
         }
         if studio_id and not (img.get("studio") or {}).get("id"):
             upd["studio_id"] = studio_id
@@ -478,12 +603,13 @@ def finalize_entry(stash, store, config, entry):
 
     multi = len(scenes) > 1
     for n, sc in enumerate(sorted(scenes, key=lambda s: _paths(s)[0] if _paths(s) else ""), 1):
+        sc_perf, sc_tags = file_ids(file_of(sc).get("key"))
         upd = {
             "id": sc["id"],
             "title": payload["title"] + (" (%d)" % n if multi else ""),
             "urls": _merge(sc.get("urls") or [], payload["urls"]),
-            "performer_ids": _merge(_ids(sc.get("performers")), performer_ids),
-            "tag_ids": _merge(_ids(sc.get("tags")), tag_ids),
+            "performer_ids": _merge(_ids(sc.get("performers")), sc_perf),
+            "tag_ids": _merge(_ids(sc.get("tags")), sc_tags),
         }
         if payload.get("date"):
             upd["date"] = payload["date"]

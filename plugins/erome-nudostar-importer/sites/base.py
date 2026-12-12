@@ -85,8 +85,11 @@ class HttpClient:
         except NotFound:
             return False
 
-    def download(self, url, destination, referer=None, min_size=512):
-        """Download to destination via a .part file. Returns dict."""
+    def download(self, url, destination, referer=None, min_size=512, progress=None):
+        """Download to destination via a .part file. Returns dict.
+
+        progress(bytes_written, total_bytes_or_None) is called after every chunk.
+        """
         if os.path.exists(destination) and os.path.getsize(destination) >= min_size:
             return {"path": destination, "downloaded": False,
                     "size": os.path.getsize(destination)}
@@ -97,12 +100,20 @@ class HttpClient:
                 ctype = (response.headers.get("Content-Type") or "").lower()
                 if ctype.startswith("text/html"):
                     raise SiteError("%s returned an HTML page instead of media" % url)
+                try:
+                    total = int(response.headers.get("Content-Length") or 0) or None
+                except ValueError:
+                    total = None
+                written = 0
                 with open(temp, "wb") as output:
                     while True:
-                        chunk = response.read(1024 * 1024)
+                        chunk = response.read(256 * 1024)
                         if not chunk:
                             break
                         output.write(chunk)
+                        written += len(chunk)
+                        if progress:
+                            progress(written, total)
             size = os.path.getsize(temp)
             if size < min_size:
                 raise SiteError("%s is too small (%d bytes)" % (url, size))
