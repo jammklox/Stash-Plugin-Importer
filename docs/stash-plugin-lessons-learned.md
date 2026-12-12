@@ -1,0 +1,101 @@
+# Stash plugin development – lessons learned
+
+Notes from building the plugins in this repo against **Stash v0.32**. Where a note says "verified", it was tested on a real Stash binary. Read this before changing or adding a plugin.
+
+## Plugin system basics
+
+- **The manifest** is `plugins/<id>/<id>.yml`. The folder name is the plugin id, and the Stash package manager unpacks the zip into `<config dir>/plugins/<id>/`.
+- **Tasks:**
+  - A task entry needs `exec`, `interface: raw` and `tasks[].defaultArgs.mode`.
+  - Stash writes `{"server_connection": {...}, "args": {...}}` to stdin.
+  - The plugin prints `{"output": ...}` or `{"error": "..."}` on stdout.
+  - Progress and log lines go to stderr as `\x01` + level char + `\x02` + message. The level char is `p` for progress (0..1), and `i`, `w` or `e` for info, warning and error.
+- **`exec: [python, ...]` works** on Debian and Ubuntu even without a `python` binary, because Stash maps it to `python3` or to the configured Python path (verified). If it fails anyway, set *Settings → System → Python executable path*.
+- **Credentials:** `server_connection` contains `SessionCookie` (the cookie name is `session`), `Port` and `Scheme`. In practice the `ApiKey` is not reliably there. To authenticate GraphQL calls, send `Cookie: session=<value>`.
+- **Plugin settings** (`settings:` in the yml) only support BOOLEAN, NUMBER and STRING. Read them with `configuration { plugins(include: ["<id>"]) }`. Anything more complex (presets, lists) belongs in the plugin's own SQLite database.
+- **Hooks** (`Image.Create.Post` …) fire during scans, but they spawn one process per object. For bulk imports, poll GraphQL by `updated_at` instead.
+
+## Jobs and the queue
+
+- **Stash runs jobs strictly one after another.** A plugin task must never wait for a job queued after it, such as a scan it started itself, because that deadlocks.
+  - Pattern: the task starts `metadataScan` and ends. The follow-up work is a second `runPluginTask` queued after the scan.
+- **For interactive UI calls use `runPluginOperation`** (a synchronous GraphQL mutation that returns the output). It does not go through the job queue.
+- **Each task or operation starts a new process.** Never load heavy things like ML models per call, since that costs seconds. Heavy or long-running work goes into a separate service. Beta Safe's helper is the example.
+
+## UI plugins (`window.PluginApi`, React 18)
+
+- **Plain JS with no build step works fine.** Use `PluginApi.React.createElement`, or build DOM inside a `useRef` container as both plugins here do.
+- **Routes:** register them with `PluginApi.register.route("/my-route", Page)`.
+  - Do not use the `/plugin/...` prefix. Stash's plugin asset handler owns it, so a page reload gives a 404 (verified).
+  - Use `/erome-nudostar` or `/beta-safe` style paths instead.
+- **Navbar:**
+  - `patch.before("MainNavBar.MenuItems", props => [newProps])` adds a menu entry.
+  - `patch.before("MainNavBar.UtilityItems", …)` adds to the right-hand icon area.
+  - Keep a DOM fallback in case a patch name disappears in a future version.
+- **`patch.instead(name, fn)`:**
+  - `fn` receives the original render arguments, with `next` as the **last** argument. Use `args.pop()`.
+  - Render the original as its **own component**, e.g. `e(Player, {next, args})` where `Player = p => p.next.apply(null, p.args)`.
+  - Calling `next()` inline inside your own component mixes its hooks with yours. React then crashes ("Something went wrong") as soon as you switch between your UI and the original (verified, ScenePlayer).
+- **There is no patchable `Lightbox` component.** Covering every image surface by patching is whack-a-mole. Beta Safe solves this with a proxy instead.
+- **Stash builds absolute media URLs from the request's `Host` header**, e.g. `paths.thumbnail = http://<host>/image/1/thumbnail?t=…`. A proxy must forward `Host` unchanged, and then all media URLs come back through the proxy (verified).
+- **A fresh Stash install shows a "Release Notes" modal** on the first page load. UI tests have to close it.
+
+## HTTP, auth and media routes
+
+- **Media routes in v0.32:**
+  - `/image/{id}/{thumbnail|image|preview}`
+  - `/scene/{id}/{screenshot|preview|webp|stream*|vtt/sprite|vtt/thumbs|caption}`, plus `/scene/{hash}_sprite.jpg`
+  - `/scene/{id}/scene_marker/{mid}/{stream|preview|screenshot}`
+  - `/performer/{id}/image`, `/gallery/{id}/{cover|preview/{n}}`, `/group/{id}/{frontimage|backimage}`
+  - `?default=true` returns the placeholder image.
+- **With a login enabled**, unauthenticated requests get **302 → /login**, not 401. A server-side client must use `allow_redirects=False`, or it ends up decoding the login HTML as an image.
+- **The API key** lives in `config.yml` as `api_key:`. Send it as the `ApiKey` header. It appears when the user generates one under *Settings → Security*, so re-read it on 401/302.
+- **Never cache "request without credentials is OK".** It is only true while Stash has no login, and the user can turn one on at any time. Re-check every few seconds, because a stale cache was a real security bug here.
+- **Proxying:**
+  - Stash's GraphQL websocket (subscriptions) must be forwarded with the `Sec-WebSocket-Protocol` header (`graphql-transport-ws`).
+  - Video uses Range requests (206). A plain streaming proxy handles both fine.
+- **Cookies are per host, not per port.** A cookie set on `:9998` is also sent to `:9999`. That is useful for a global on/off cookie.
+
+## External downloads
+
+- **GitHub release assets of NudeNet now redirect to a login page** (HTTP 302 to `github.com/login`).
+  - Always validate a download: check the size, and that it doesn't start with `<`.
+  - The 320n model is bundled in the PyPI wheel `nudenet==3.4.2`. Fetch it with `pip download --no-deps` and unzip.
+
+## Debian and server specifics
+
+- **Debian/Ubuntu ship Python without `ensurepip`.** `python3 -m venv` needs the `python3-venv` package, so a one-time root step is unavoidable. Do everything else as the Stash user.
+- **systemd:** `PartOf=stash.service` plus `WantedBy=stash.service` (and `After=`) makes a helper start and stop with Stash. `Restart=always` brings it back after it exits itself, which is how the self-restart after a plugin update works (verified).
+- **Keep a helper's venv owned by the service user**, so it can `pip install` changed requirements itself. Beta Safe's `run.sh` compares a sha of `requirements.txt` for this.
+- **Keep data outside the plugin folder**, because plugin updates replace that folder. Use `/var/lib/<name>` or `<config dir>/plugin_data/<id>`.
+
+## Testing (works well, no server access needed)
+
+- **Stash in WSL:**
+  - Download the `stash-linux` binary for the server's version and write a minimal `config.yml`: `stash: [{path}]`, `database`, `generated`, `cache`, `blobs_path`, `plugins_path`, `host`, `port`. Pre-create `generated/{vtt,screenshots,tmp}`, or sprite and preview generation fails.
+  - WSL Ubuntu has systemd. Run Stash as a `stash.service` there to test units for real.
+  - Symlink the repo plugin folder into `plugins_path` for live edits.
+  - Install `ffmpeg` and `sqlite3` with apt.
+- **The WSL VM shuts down when idle.** Keep it alive with a background `wsl.exe -d Ubuntu -- sleep 14400`.
+- **Git Bash quirks:**
+  - It rewrites `/var/...` arguments into Windows paths. Prefix with `MSYS_NO_PATHCONV=1`, or put the commands into a script file.
+  - Strip `\r` from scripts written on Windows (`tr -d '\r'`).
+- **GraphQL test helpers:**
+  - `metadataScan(input:{scanGenerateCovers:true, scanGenerateThumbnails:true, …})`
+  - `configureGeneral(input:{username, password})` enables a login.
+  - `generateAPIKey(input:{})`
+  - `installPackages(type: Plugin, packages:[{id, sourceURL}])` installs from a locally served `index.yml`. Serve it with `python3 -m http.server`.
+- **UI tests:**
+  - Run headless Edge with `--remote-debugging-port` and drive it over CDP with `websocket-client` from a scratchpad venv.
+  - Set the cookies with `Network.setCookie`, collect `Runtime.exceptionThrown`, and take screenshots.
+  - Kill Edge with `taskkill /T` (plain `terminate()` leaves child processes behind).
+- **Test images:** the public-domain astronaut photo from scikit-image (`v0.22.0/skimage/data/astronaut.png`) has a clear face. Use a "blur FACE_FEMALE" preset to check censoring without explicit material.
+- **Clean up afterwards:** units, `/var/lib/<name>`, the test folder.
+
+## Repo and release workflow
+
+- **One repo, one plugin source:**
+  - `build_site.sh` zips every `plugins/*/` folder and writes `index.yml`, following `stashapp/plugins-repo-template`.
+  - The GitHub Action deploys it to Pages on every push to `main` that touches `plugins/**`.
+- **The index version is `<yml version>-<last commit hash of that folder>`.** Bump `version:` in the yml for every user-visible change.
+- **Commits** use `jammklox <364744403+jammklox@users.noreply.github.com>`. Push only after the user agrees.
