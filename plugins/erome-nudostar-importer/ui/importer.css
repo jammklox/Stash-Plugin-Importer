@@ -108,6 +108,7 @@ body.ennu-no-scroll { overflow: hidden; }
 .ennu-st-mapped { background: rgba(23, 162, 184, 0.9); }
 .ennu-st-missing, .ennu-q-pending, .ennu-q-downloading, .ennu-q-downloaded { background: rgba(210, 140, 20, 0.92); }
 .ennu-st-ignored { background: #6c757d; }
+.ennu-st-suggested { background: transparent; border: 1px dashed rgba(255, 255, 255, 0.45); color: inherit; }
 .ennu-q-failed { background: rgba(248, 81, 73, 0.92); }
 
 /* ------------------------------------------------------------ toolbar / filters / pagination */
@@ -337,6 +338,8 @@ body.ennu-no-scroll { overflow: hidden; }
 .ennu-entity-section-head h4 { margin: 0; font-size: 1.02rem; }
 .ennu-entity-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; padding: 0.55rem 0.65rem; margin: 0.35rem 0; border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 0.55rem; background: rgba(255, 255, 255, 0.025); }
 .ennu-entity-row.ennu-entity-skip { opacity: 0.55; }
+.ennu-entity-row.ennu-entity-suggested { opacity: 1; border-style: dashed; background: transparent; }
+.ennu-entity-row.ennu-entity-suggested .ennu-entity-main { opacity: 0.75; }
 .ennu-entity-main { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; min-width: 0; }
 .ennu-entity-name strong { display: block; }
 .ennu-entity-name small { display: block; opacity: 0.6; font-size: 0.75rem; }
