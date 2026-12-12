@@ -20,7 +20,7 @@ from sites import SiteError, erome, nudostar  # noqa: E402
 from stash_api import Stash, StashError  # noqa: E402
 from store import Store, default_data_dir  # noqa: E402
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 CHECK_TASK = "Check watchlist"
 
 

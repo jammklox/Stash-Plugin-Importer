@@ -350,6 +350,7 @@
         h("button", { class: "btn btn-sm btn-secondary", onclick: function () { selectWhere(function () { return true; }); } }, "Alle"),
         h("button", { class: "btn btn-sm btn-secondary", onclick: function () { selectWhere(function (i) { return !i.imported; }); } }, "Nur neue"),
         hasVideos ? h("button", { class: "btn btn-sm btn-secondary", onclick: function () { selectWhere(function (i) { return i.kind === "image" && !i.imported; }); } }, "Nur neue Bilder") : null,
+        hasVideos ? h("button", { class: "btn btn-sm btn-secondary", onclick: function () { selectWhere(function (i) { return i.kind === "video" && !i.imported; }); } }, "Nur neue Videos") : null,
         h("button", { class: "btn btn-sm btn-secondary", onclick: function () { selectWhere(function () { return false; }); } }, "Keine")),
       h("div", { class: "ennu-toolbar-actions" },
         h("button", { class: "btn btn-secondary", onclick: function () { S.drawer = true; render(); } },
@@ -771,6 +772,9 @@
       var reviewed = await op({ mode: "review", draft: S.preview.draft });
       reviewed.organized = false;
       reviewed.watch = S.preview.type === "model" && !S.preview.watch;
+      // studio and the site's tags are only suggestions: nothing is applied until "Übernehmen"
+      if (reviewed.studio) markSuggested(reviewed.studio);
+      reviewed.tags.forEach(function (t) { if (!t.marker) markSuggested(t); });
       S.review = reviewed;
       S.step = 0;
       S.matrixPage = 0;
@@ -781,11 +785,16 @@
 
   var STATUS_LABEL = { exists: "vorhanden", mapped: "gemappt", missing: "neu", ignored: "ignoriert" };
 
+  function markSuggested(e) { e.suggested = true; e.action = "skip"; }
+  function isPending(e) { return !!(e && e.suggested && e.action === "skip"); }
+  function acceptSuggestion(e) { e.action = e.id ? "use" : "create"; e.remember_ignore = false; }
+
   function entityRow(kind, e, onRemove) {
     var row = h("div", { class: "ennu-entity-row" });
     function draw() {
       clear(row);
-      var target = e.action === "use" ? (e.target || e.name) : e.action === "create" ? e.name + " (wird angelegt)" : "wird ignoriert";
+      var target = e.action === "use" ? (e.target || e.name) : e.action === "create" ? e.name + " (wird angelegt)"
+        : isPending(e) ? "Vorschlag - wird nicht übernommen" : "wird ignoriert";
       var actions = h("select", { class: "form-control form-control-sm ennu-select",
         onchange: function () { e.action = actions.value; draw(); } },
         e.id ? h("option", { value: "use", text: "Verwenden: " + (e.target || e.name) }) : null,
@@ -811,18 +820,21 @@
           } catch (err) { results.textContent = err.message; }
         }, 300);
       });
-      row.className = "ennu-entity-row ennu-entity-" + e.action;
+      row.className = "ennu-entity-row ennu-entity-" + e.action + (isPending(e) ? " ennu-entity-suggested" : "");
       append(row, [
         h("div", { class: "ennu-entity-main" },
           h("div", { class: "ennu-entity-name" },
             h("strong", { text: e.name }),
             e.marker ? h("small", { text: "Import-Markierung" }) : null),
           h("span", { class: "ennu-badge ennu-st-" + e.status, text: STATUS_LABEL[e.status] || e.status }),
+          isPending(e) ? h("span", { class: "ennu-badge ennu-st-suggested", text: "Vorschlag" }) : null,
           h("span", { class: "ennu-entity-target", text: "→ " + target })),
         h("div", { class: "ennu-entity-controls" },
-          actions,
+          isPending(e) ? h("button", { class: "btn btn-sm btn-primary", title: (e.id ? "vorhandenen Eintrag verwenden: " + (e.target || e.name) : "neu anlegen"),
+            onclick: function () { acceptSuggestion(e); render(); } }, "✓ Übernehmen") : null,
+          isPending(e) ? null : actions,
           e.marker ? null : search,
-          e.action === "skip" && !e.marker ? h("label", { class: "ennu-small ennu-inline-check" },
+          e.action === "skip" && !e.marker && !isPending(e) ? h("label", { class: "ennu-small ennu-inline-check" },
             h("input", { type: "checkbox", checked: e.remember_ignore, onchange: function (ev) { e.remember_ignore = ev.target.checked; } }),
             " immer ignorieren") : null,
           onRemove ? h("button", { class: "ennu-icon-button", title: "Entfernen", onclick: onRemove }, "×") : null),
@@ -925,7 +937,7 @@
   }
 
   function renderStepMapping(section, r) {
-    section.appendChild(stepHeading("Zuordnung", "Jeder Name wird mit Stash abgeglichen: vorhanden, neu anlegen, ignorieren oder auf einen anderen Eintrag mappen. Mappings werden für nächste Importe gemerkt."));
+    section.appendChild(stepHeading("Zuordnung", "Jeder Name wird mit Stash abgeglichen: vorhanden, neu anlegen, ignorieren oder auf einen anderen Eintrag mappen. Studio und Tags der Seite sind nur Vorschläge und werden erst mit \u201eÜbernehmen\u201c angewendet. Mappings werden für nächste Importe gemerkt."));
     var perf = h("div", { class: "ennu-entity-section" },
       h("div", { class: "ennu-entity-section-head" }, h("h4", { text: "👤 Performer (" + r.performers.length + ")" })));
     r.performers.forEach(function (e, idx) {
@@ -939,14 +951,18 @@
       h("div", { class: "ennu-entity-section-head" }, h("h4", { text: "🏢 Studio" })));
     if (r.studio) studio.appendChild(entityRow("studio", r.studio, function () { r.studio = null; render(); }));
     else studio.appendChild(h("p", { class: "ennu-small ennu-muted", text: "Kein Studio." }));
+    if (r.studio && r.studio.suggested && r.studio.action !== "skip") {
+      studio.appendChild(h("button", { class: "btn btn-sm btn-link", onclick: function () { markSuggested(r.studio); render(); } }, "doch nicht übernehmen"));
+    }
     section.appendChild(studio);
 
     var tags = h("div", { class: "ennu-entity-section" },
       h("div", { class: "ennu-entity-section-head" },
-        h("h4", { text: "# Tags (" + r.tags.length + ")" }),
+        h("h4", { text: "# Tags (" + r.tags.filter(function (t) { return t.action !== "skip"; }).length + " von " + r.tags.length + " übernommen)" }),
         h("div", { class: "ennu-toolbar-group" },
-          h("button", { class: "btn btn-sm btn-secondary", onclick: function () { r.tags.forEach(function (t) { if (t.status === "missing") t.action = "create"; }); render(); } }, "alle neuen anlegen"),
-          h("button", { class: "btn btn-sm btn-secondary", onclick: function () { r.tags.forEach(function (t) { if (t.status === "missing" && !t.marker) t.action = "skip"; }); render(); } }, "alle neuen ignorieren"))));
+          h("button", { class: "btn btn-sm btn-primary", disabled: !r.tags.some(isPending),
+            onclick: function () { r.tags.forEach(function (t) { if (isPending(t)) acceptSuggestion(t); }); render(); } }, "✓ alle Vorschläge übernehmen"),
+          h("button", { class: "btn btn-sm btn-secondary", onclick: function () { r.tags.forEach(function (t) { if (t.suggested && !t.marker) markSuggested(t); }); render(); } }, "alle Vorschläge verwerfen"))));
     r.tags.forEach(function (e, idx) {
       tags.appendChild(entityRow("tag", e, function () { r.tags.splice(idx, 1); render(); }));
     });
