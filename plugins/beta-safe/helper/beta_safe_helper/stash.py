@@ -172,6 +172,160 @@ class Stash:
                 return
             page += 1
 
+    # ------------------------------------------------------------ Body Quiz
+    async def _paged(self, fn, arg, ftype, field, fields, since, per_page=500):
+        query = ("query BSPaged($f: FindFilterType, $c: %s) { %s(filter: $f, %s: $c) { count %s { %s } } }"
+                 % (ftype, fn, arg, field, fields))
+        criteria = {"updated_at": {"value": since, "modifier": "GREATER_THAN"}} if since else {}
+        page = 1
+        while True:
+            data = await self.gql(query, {
+                "f": {"page": page, "per_page": per_page, "sort": "updated_at", "direction": "ASC"},
+                "c": criteria,
+            })
+            items = (data.get(fn) or {}).get(field) or []
+            for item in items:
+                yield item
+            if len(items) < per_page:
+                return
+            page += 1
+
+    async def list_image_index(self, since):
+        """Yield image dicts with size, rating, performers and tags (for the game index)."""
+        fields = ("id updated_at rating100 performers { id } tags { id } "
+                  "visual_files { __typename ... on ImageFile { width height path } "
+                  "... on VideoFile { width height path } }")
+        async for item in self._paged("findImages", "image_filter", "ImageFilterType", "images", fields, since):
+            files = item.get("visual_files") or [{}]
+            f = files[0] or {}
+            yield {
+                "id": int(item["id"]),
+                "updated": item.get("updated_at"),
+                "w": f.get("width") or 0,
+                "h": f.get("height") or 0,
+                "is_video": 1 if f.get("__typename") == "VideoFile" else 0,
+                "path": f.get("path") or "",
+                "rating": item.get("rating100"),
+                "performers": [int(p["id"]) for p in item.get("performers") or []],
+                "tags": [int(t["id"]) for t in item.get("tags") or []],
+            }
+
+    async def list_performer_index(self, since):
+        fields = ("id name alias_list gender favorite ethnicity hair_color eye_color country birthdate "
+                  "updated_at tags { id }")
+        async for item in self._paged("findPerformers", "performer_filter", "PerformerFilterType", "performers",
+                                      fields, since):
+            birth = item.get("birthdate") or ""
+            yield {
+                "id": int(item["id"]),
+                "name": item.get("name") or "",
+                "aliases": item.get("alias_list") or [],
+                "gender": item.get("gender") or "",
+                "favorite": 1 if item.get("favorite") else 0,
+                "ethnicity": item.get("ethnicity") or "",
+                "hair_color": item.get("hair_color") or "",
+                "eye_color": item.get("eye_color") or "",
+                "country": item.get("country") or "",
+                "birth_year": int(birth[:4]) if birth[:4].isdigit() else None,
+                "updated": item.get("updated_at"),
+                "tags": [int(t["id"]) for t in item.get("tags") or []],
+            }
+
+    async def random_scene(self, performer_id):
+        """A random scene of the performer: {id, title, preview} or None."""
+        data = await self.gql(
+            "query($f: FindFilterType, $c: SceneFilterType) { findScenes(filter: $f, scene_filter: $c) "
+            "{ scenes { id title } } }",
+            {"f": {"per_page": 1, "sort": "random"},
+             "c": {"performers": {"value": [str(performer_id)], "modifier": "INCLUDES"}}})
+        scenes = (data.get("findScenes") or {}).get("scenes") or []
+        return scenes[0] if scenes else None
+
+    async def performer_media(self, performer_id, kind, page=1, per_page=60):
+        """Images or scenes (with markers) of a performer for the story editor."""
+        perf = {"performers": {"value": [str(performer_id)], "modifier": "INCLUDES"}}
+        if kind == "scene":
+            data = await self.gql(
+                "query($f: FindFilterType, $c: SceneFilterType) { findScenes(filter: $f, scene_filter: $c) "
+                "{ count scenes { id title files { duration } scene_markers { id title seconds end_seconds "
+                "primary_tag { name } } } } }",
+                {"f": {"page": page, "per_page": per_page, "sort": "date", "direction": "DESC"}, "c": perf})
+            res = data.get("findScenes") or {}
+            return {"count": res.get("count", 0), "items": [{
+                "id": int(s["id"]), "title": s.get("title") or "",
+                "duration": ((s.get("files") or [{}])[0] or {}).get("duration") or 0,
+                "markers": [{"id": int(m["id"]), "title": m.get("title") or (m.get("primary_tag") or {}).get("name", ""),
+                             "start": m.get("seconds") or 0, "end": m.get("end_seconds")}
+                            for m in s.get("scene_markers") or []]} for s in res.get("scenes") or []]}
+        data = await self.gql(
+            "query($f: FindFilterType, $c: ImageFilterType) { findImages(filter: $f, image_filter: $c) "
+            "{ count images { id title } } }",
+            {"f": {"page": page, "per_page": per_page, "sort": "date", "direction": "DESC"}, "c": perf})
+        res = data.get("findImages") or {}
+        return {"count": res.get("count", 0),
+                "items": [{"id": int(i["id"]), "title": i.get("title") or ""} for i in res.get("images") or []]}
+
+    async def media_under_path(self, fragment):
+        """Images and scenes whose file path contains `fragment` (story folders)."""
+        out = []
+        for fn, arg, ftype, field, files in (
+                ("findImages", "image_filter", "ImageFilterType", "images",
+                 "visual_files { ... on ImageFile { path } ... on VideoFile { path } }"),
+                ("findScenes", "scene_filter", "SceneFilterType", "scenes", "files { path }")):
+            page = 1
+            while True:
+                data = await self.gql(
+                    "query($f: FindFilterType, $c: %s) { %s(filter: $f, %s: $c) { %s { id performers { id name } %s } } }"
+                    % (ftype, fn, arg, field, files),
+                    {"f": {"page": page, "per_page": 500}, "c": {"path": {"value": fragment, "modifier": "INCLUDES"}}})
+                items = (data.get(fn) or {}).get(field) or []
+                for it in items:
+                    # Stash merges identical files into one item with several files: every
+                    # path counts, so the same picture can sit in several story levels.
+                    perfs = [(int(p["id"]), p["name"]) for p in it.get("performers") or []]
+                    for f in it.get("visual_files") or it.get("files") or []:
+                        path = (f or {}).get("path") or ""
+                        if fragment.lower() in path.lower().replace("\\", "/"):
+                            out.append({"kind": "image" if field == "images" else "scene", "id": int(it["id"]),
+                                        "path": path, "performers": perfs})
+                if len(items) < 500:
+                    break
+                page += 1
+        return out
+
+    async def performer_scenes(self, performer_id, n=3):
+        data = await self.gql(
+            "query($f: FindFilterType, $c: SceneFilterType) { findScenes(filter: $f, scene_filter: $c) "
+            "{ scenes { id } } }",
+            {"f": {"per_page": n, "sort": "random"},
+             "c": {"performers": {"value": [str(performer_id)], "modifier": "INCLUDES"}}})
+        return [int(s["id"]) for s in (data.get("findScenes") or {}).get("scenes") or []]
+
+    async def find_tags(self, q, limit=20):
+        data = await self.gql(
+            "query($f: FindFilterType) { findTags(filter: $f) { tags { id name image_count } } }",
+            {"f": {"q": q, "per_page": limit, "sort": "images_count", "direction": "DESC"}})
+        return (data.get("findTags") or {}).get("tags") or []
+
+    async def ensure_tag(self, name):
+        data = await self.gql(
+            "query($c: TagFilterType) { findTags(tag_filter: $c, filter: {per_page: 1}) { tags { id } } }",
+            {"c": {"name": {"value": name, "modifier": "EQUALS"}}})
+        tags = (data.get("findTags") or {}).get("tags") or []
+        if tags:
+            return tags[0]["id"]
+        data = await self.gql("mutation($i: TagCreateInput!) { tagCreate(input: $i) { id } }", {"i": {"name": name}})
+        return data["tagCreate"]["id"]
+
+    async def tag_image(self, image_id, tag_id, add=True):
+        await self.gql(
+            "mutation($i: BulkImageUpdateInput!) { bulkImageUpdate(input: $i) { id } }",
+            {"i": {"ids": [str(image_id)], "tag_ids": {"ids": [str(tag_id)], "mode": "ADD" if add else "REMOVE"}}})
+
+    async def image_tag_ids(self, image_id):
+        data = await self.gql("query($id: ID!) { findImage(id: $id) { tags { id } } }", {"id": str(image_id)})
+        return [t["id"] for t in ((data.get("findImage") or {}).get("tags") or [])]
+
 
 async def _decoded(resp):
     import gzip

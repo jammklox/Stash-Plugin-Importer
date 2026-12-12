@@ -5,6 +5,7 @@ and follows its progress so the Stash job list shows it.
 """
 
 import json
+import signal
 import sys
 import time
 import urllib.error
@@ -55,16 +56,24 @@ class Conn:
         with urllib.request.urlopen(req, timeout=60, context=ctx) as resp:
             return json.loads(resp.read().decode("utf-8") or "null")
 
-    def helper_port(self):
+    def plugin_settings(self):
         try:
             data = self.request(self.stash + "/graphql", {
                 "query": "query($ids: [ID!]) { configuration { plugins(include: $ids) } }",
                 "variables": {"ids": [PLUGIN_ID]}})
             conf = (((data or {}).get("data") or {}).get("configuration") or {}).get("plugins") or {}
-            port = int(float((conf.get(PLUGIN_ID) or {}).get("helperPort") or 0))
-            return port or 9998
+            return conf.get(PLUGIN_ID) or {}
         except Exception:  # noqa: BLE001
-            return 9998
+            return {}
+
+
+# jobs that work on a limited batch and stop when the Stash task is stopped
+BATCH = ("detect_batch", "detect_candidates", "prerender")
+STOP = {"flag": False}
+
+
+def _on_stop(_signum, _frame):
+    STOP["flag"] = True
 
 
 def main():
@@ -73,36 +82,68 @@ def main():
     args = payload.get("args") or {}
     mode = args.get("mode") or "detect_new"
     conn = Conn(payload.get("server_connection"))
-    helper = "http://127.0.0.1:%d/beta-safe-api/" % conn.helper_port()
+    settings = conn.plugin_settings()
+    port = int(float(settings.get("helperPort") or 0)) or 9998
+    limit = int(float(settings.get("batchSize") or 0))
+    helper = "http://127.0.0.1:%d/beta-safe-api/" % port
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _on_stop)
+        except (ValueError, OSError):
+            pass
 
     try:
-        started = conn.request(helper + "jobs/" + mode, {})
+        started = conn.request(helper + "jobs/" + mode, {"limit": limit, "task": mode in BATCH})
     except urllib.error.HTTPError as exc:
         return {"error": "Beta Safe helper refused the job: HTTP %d %s" % (exc.code, exc.read()[:200])}
     except (urllib.error.URLError, OSError) as exc:
         return {"error": "Beta Safe helper is not running (%s). Install it once with: "
                          "sudo bash <stash config dir>/plugins/beta-safe/setup.sh" % exc}
-    log("i", "Beta Safe: %s %s" % (mode, started.get("state")))
+    if mode == "stop":
+        msg = "Beta Safe: stopped %s, %s item(s) back in the backlog" % (
+            ", ".join(started.get("jobs") or []) or "nothing running", started.get("requeued", 0))
+        log("i", msg)
+        return {"output": msg}
+    log("i", "Beta Safe: %s %s%s" % (mode, started.get("state"),
+                                     " (batch size %d)" % limit if mode in BATCH and limit else ""))
 
-    # follow the helper job so the Stash job list shows progress
-    deadline = time.time() + 6 * 3600
+    # follow the helper job so the Stash job list shows progress; batch jobs get a heartbeat,
+    # and when Stash stops this task the heartbeat stops and the helper cancels the batch
     job = {}
-    while time.time() < deadline:
+    deadline = time.time() + (7 * 24 * 3600 if mode in BATCH else 6 * 3600)
+    while time.time() < deadline and not STOP["flag"]:
         time.sleep(2)
         try:
-            status = conn.request(helper + "status")
+            if mode in BATCH:
+                job = conn.request(helper + "jobs/%s/ping" % mode, {}).get("job") or {}
+            else:
+                job = (conn.request(helper + "status").get("jobs") or {}).get(mode) or {}
         except Exception:  # noqa: BLE001
             break
-        job = (status.get("jobs") or {}).get(mode) or {}
         if job.get("total"):
             progress(job.get("done", 0) / float(job["total"]))
         if job.get("state") != "running":
             break
+    if STOP["flag"] and mode in BATCH:
+        try:
+            conn.request(helper + "jobs/stop", {})
+        except Exception:  # noqa: BLE001
+            pass
+        return {"output": "Beta Safe %s stopped" % mode}
     if job.get("state") == "failed":
         return {"error": "Beta Safe %s failed: %s" % (mode, job.get("error"))}
-    msg = "Beta Safe %s: %s (%s items)" % (mode, job.get("state", "started"), job.get("done", "?"))
+    if job.get("total"):
+        count = "%s of %s items" % (job.get("done", "?"), job["total"])
+    else:
+        count = "%s items" % job.get("done", "?")
+    msg = "Beta Safe %s: %s (%s)" % (mode, job.get("state", "started"), count)
+    if job.get("rate"):
+        msg += ", %.2f items/s" % job["rate"]
+    if job.get("backlog") is not None:
+        msg += ", %s still in the backlog" % job["backlog"]
     if mode in ("detect_new", "detect_all", "redetect_all"):
-        msg += " - detection continues in the background of the helper, see the Beta Safe page."
+        msg += " - run 'Detect next batch' to work through the backlog."
     log("i", msg)
     return {"output": msg}
 

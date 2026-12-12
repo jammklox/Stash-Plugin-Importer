@@ -85,11 +85,46 @@ DEFAULT_SETTINGS = {
     "workers": 2,                       # CPU worker processes (detection + rendering)
     "pause_from": "",                   # "HH:MM" - no background detection in this window
     "pause_to": "",
-    "model": "320n",                    # 320n (fast) or 640m (accurate, slow)
+    "model": "640m",                    # 640m (accurate, default) or 320n (fast)
     "full_max_side": 4096,              # full images are rendered at most this large
     "jpeg_quality": 88,
     "cache_max_gb": 10,
 }
+
+
+# --------------------------------------------------------------- Body Quiz
+# game part -> NudeNet labels (exposed, covered)
+PARTS = {
+    "feet": {"name": "Feet", "exposed": ["FEET_EXPOSED"], "covered": ["FEET_COVERED"]},
+    "armpits": {"name": "Armpits", "exposed": ["ARMPITS_EXPOSED"], "covered": ["ARMPITS_COVERED"]},
+    "breasts": {"name": "Breasts", "exposed": ["FEMALE_BREAST_EXPOSED"], "covered": ["FEMALE_BREAST_COVERED"]},
+    "pussy": {"name": "Pussy", "exposed": ["FEMALE_GENITALIA_EXPOSED"], "covered": ["FEMALE_GENITALIA_COVERED"]},
+    "cock": {"name": "Cock", "exposed": ["MALE_GENITALIA_EXPOSED"], "covered": []},
+    "ass": {"name": "Ass", "exposed": ["BUTTOCKS_EXPOSED"], "covered": ["BUTTOCKS_COVERED"]},
+    "anus": {"name": "Anus", "exposed": ["ANUS_EXPOSED"], "covered": ["ANUS_COVERED"]},
+    "belly": {"name": "Belly", "exposed": ["BELLY_EXPOSED"], "covered": ["BELLY_COVERED"]},
+    "chest": {"name": "Male chest", "exposed": ["MALE_BREAST_EXPOSED"], "covered": []},
+    # faces give the answer away; only for testing with harmless pictures
+    "face": {"name": "Face (test only)", "exposed": ["FACE_FEMALE", "FACE_MALE"], "covered": [], "test": True},
+}
+# labels that belong to one gender (Stash performer gender)
+LABEL_GENDER = {
+    "FEMALE_BREAST_EXPOSED": "FEMALE", "FEMALE_BREAST_COVERED": "FEMALE",
+    "FEMALE_GENITALIA_EXPOSED": "FEMALE", "FEMALE_GENITALIA_COVERED": "FEMALE",
+    "FACE_FEMALE": "FEMALE",
+    "MALE_GENITALIA_EXPOSED": "MALE", "MALE_BREAST_EXPOSED": "MALE", "FACE_MALE": "MALE",
+}
+FACE_LABELS = ("FACE_FEMALE", "FACE_MALE")
+
+
+def label_part(label):
+    """(part, covered) for a NudeNet label, or (None, None)."""
+    for part, spec in PARTS.items():
+        if label in spec["exposed"]:
+            return part, 0
+        if label in spec["covered"]:
+            return part, 1
+    return None, None
 
 
 def clean_preset(data):

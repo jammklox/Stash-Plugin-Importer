@@ -171,21 +171,31 @@
     var rows = kinds.filter(function (k) { return st.counts[k]; }).map(function (k) {
       var c = st.counts[k];
       return h("tr", {}, h("td", {}, k.replace("_", " ")), h("td", {}, c.done || 0),
-        h("td", {}, c.pending || 0), h("td", {}, c.error || 0));
+        h("td", {}, c.pending || 0), h("td", {}, c.backlog || 0), h("td", {}, c.error || 0));
     });
     var jobs = Object.keys(st.jobs || {}).map(function (name) {
       var j = st.jobs[name];
       return h("li", {}, name + ": " + j.state + (j.total ? " " + j.done + "/" + j.total : (j.done ? " (" + j.done + ")" : "")) +
-        (j.error ? " - " + j.error : ""));
+        (j.rate ? " - " + j.rate + " items/s" : "") + (j.error ? " - " + j.error : ""));
     });
+    var quiz = st.quiz && st.quiz.parts ? Object.keys(st.quiz.parts).map(function (p) {
+      var e = st.quiz.parts[p].exposed;
+      return e ? p + " " + e.images : null;
+    }).filter(Boolean).join(", ") : "";
     var warn = [];
     if (st.disk_version !== st.version) warn.push("Plugin updated to " + st.disk_version + " - the helper restarts in a few seconds.");
     if (st.model_error) warn.push("Model problem: " + st.model_error);
     if (!st.api_key) warn.push("No Stash API key found. If Stash has a login, create one under Settings > Security > API Key - the helper reads it from config.yml automatically.");
 
-    function job(name, label, title) {
+    function job(name, label, title, ask) {
       return h("button", { class: "btn btn-secondary btn-sm mr-2 mb-2", title: title, onclick: async function () {
-        try { await api("jobs/" + name, { method: "POST", body: {} }); flash("ok", label + " started"); refreshStatus(); }
+        var body = {};
+        if (ask) {
+          var n = window.prompt("How many items? (0 = everything)", "1000");
+          if (n === null) return;
+          body.limit = parseInt(n, 10) || 0;
+        }
+        try { await api("jobs/" + name, { method: "POST", body: body }); flash("ok", label + " started"); refreshStatus(); }
         catch (e) { flash("error", e.message); }
       } }, label);
     }
@@ -197,15 +207,25 @@
         h("p", {}, "Helper " + st.version + " - model " + st.model + " - " + st.workers + " worker(s)" +
           (st.paused ? " - paused (time window)" : "") + " - " + st.running + " detecting now"),
         h("table", { class: "table table-sm bs-table" },
-          h("thead", {}, h("tr", {}, h("th", {}, "Type"), h("th", {}, "Detected"), h("th", {}, "Queued"), h("th", {}, "Errors"))),
-          h("tbody", {}, rows.length ? rows : h("tr", {}, h("td", { colspan: "4" }, "Nothing known yet - run 'Detect new media' or wait for the next poll.")))),
+          h("thead", {}, h("tr", {}, h("th", {}, "Type"), h("th", {}, "Detected"), h("th", {}, "Queued"),
+            h("th", { title: "Known but not detected yet (or detected with another model) - run 'Detect next batch'" }, "Backlog"), h("th", {}, "Errors"))),
+          h("tbody", {}, rows.length ? rows : h("tr", {}, h("td", { colspan: "5" }, "Nothing known yet - run 'Detect new media' or wait for the next poll.")))),
+        h("p", {}, "Backlog: " + (st.backlog || 0) + " item(s) to detect with " + st.model +
+          (st.rate && st.rate.items ? " - last batch: " + st.rate.items + " items in " + Math.round(st.rate.seconds) + " s (" +
+            (st.rate.items / Math.max(1, st.rate.seconds)).toFixed(2) + "/s)" : "")),
         h("p", {}, "Cache: " + fmtBytes(st.cache_bytes) + " - last poll: " + fmtTime(st.last_poll)),
+        st.quiz ? h("p", {}, h("a", { href: "/body-quiz", onclick: function (ev) { ev.preventDefault(); go("/body-quiz"); } }, "Body Quiz"),
+          ": " + (quiz || "no usable pictures yet") + " (" + st.quiz.with_performers + " of " + st.quiz.indexed + " images have performers)") : null,
         jobs.length ? h("ul", {}, jobs) : null,
         h("div", {},
           job("detect_new", "Detect new media", "Find new or changed items in Stash"),
-          job("detect_all", "Detect all", "Queue every item without detections (and retry errors)"),
-          job("redetect_all", "Re-detect everything", "Forget all detections and run NudeNet again"),
-          job("prerender", "Pre-render active preset", "Render all thumbnails for the active preset now"),
+          job("detect_batch", "Detect next batch", "Detect the next N backlog items (game pictures first)", true),
+          job("detect_candidates", "Detect game pictures", "Detect the next N images with tagged performers", true),
+          job("prerender", "Pre-render next batch", "Render the next N missing thumbnails for the active preset", true),
+          job("stop", "Stop batches", "Stop running batches; their rest goes back into the backlog"),
+          job("detect_all", "Add all to backlog", "List everything in Stash; undetected items go into the backlog"),
+          job("redetect_all", "Re-detect everything", "Put everything back into the backlog (old boxes stay in use until replaced)"),
+          job("quiz_index", "Rebuild quiz index", "Re-read image sizes, performers and tags for Body Quiz"),
           job("cleanup", "Clean up cache", "Remove renders of old presets, trim to the size limit")),
         st.errors && st.errors.length ? h("details", {}, h("summary", {}, "Recent errors"),
           h("ul", {}, st.errors.map(function (e) { return h("li", {}, e.kind + " " + e.id + ": " + e.error); }))) : null));
@@ -342,8 +362,8 @@
         field("poll_minutes", "Check Stash for changes every (minutes)", "number"),
         h("div", { class: "bs-row" }, h("label", {}, "Model "),
           h("select", { class: "form-control form-control-sm bs-inline", onchange: function (ev) { s.model = ev.target.value; } },
-            h("option", { value: "320n", selected: s.model === "320n" }, "320n - fast (recommended)"),
-            h("option", { value: "640m", selected: s.model === "640m" }, "640m - more accurate, ~10x slower (copy 640m.onnx to /var/lib/beta-safe/models first)"))),
+            h("option", { value: "640m", selected: s.model === "640m" }, "640m - accurate, ~10x slower (copy 640m.onnx to /var/lib/beta-safe/models first)"),
+            h("option", { value: "320n", selected: s.model === "320n" }, "320n - fast, misses small parts"))),
         field("workers", "CPU workers", "number", "Parallel detection/render processes (they run with lowest priority)"),
         field("pause_from", "No background detection from (HH:MM)", "text"),
         field("pause_to", "until (HH:MM)", "text"),
