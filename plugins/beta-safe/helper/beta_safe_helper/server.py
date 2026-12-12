@@ -52,11 +52,12 @@ def revealed(request, scene_id):
 
 
 class Server:
-    def __init__(self, config, db, stash, engine):
+    def __init__(self, config, db, stash, engine, game=None):
         self.config = config
         self.db = db
         self.stash = stash
         self.engine = engine
+        self.game = game
         self.version = read_version()
         self.started = time.time()
         self._cache_size = (0.0, 0)
@@ -313,7 +314,14 @@ class Server:
             data = await self.engine.preview(body.get("kind", "image"), int(body["id"]), preset)
             return web.Response(body=data, content_type="image/jpeg", headers=_nocache())
         if route.startswith("jobs/") and method == "POST":
-            return web.json_response(await self.engine.run_job(route.split("/", 1)[1]))
+            parts = route.split("/")
+            if len(parts) == 3 and parts[2] == "ping":
+                job = self.engine.ping(parts[1])
+                return web.json_response({"job": _job_public(job)})
+            body = await request.json() if request.body_exists else {}
+            return web.json_response(await self.engine.run_job(parts[1], body if isinstance(body, dict) else {}))
+        if route.startswith("game/") and self.game is not None:
+            return await self._game(request, route[5:])
         if route == "restart" and method == "POST":
             asyncio.get_running_loop().call_later(0.5, os.kill, os.getpid(), signal.SIGTERM)
             return web.json_response({"restarting": True})
@@ -334,7 +342,10 @@ class Server:
             "paused": self.engine._paused(settings),
             "counts": self.db.counts(),
             "running": len(self.engine.bg_running),
-            "jobs": self.engine.jobs,
+            "jobs": {k: _job_public(v) for k, v in self.engine.jobs.items()},
+            "backlog": self.db.backlog_count(self.engine.kinds(settings), self.engine.model_name),
+            "rate": {"items": self.engine.rate[0], "seconds": round(self.engine.rate[1], 1)},
+            "quiz": self.game.index.ready_counts() if self.game is not None else None,
             "last_poll": self.engine.last_poll,
             "errors": self.db.recent_errors(),
             "cache_bytes": self._cache_size[1],
@@ -342,6 +353,150 @@ class Server:
             "api_key": bool(self.config.api_key),
             "settings": settings,
         }
+
+
+    # ------------------------------------------------------------ body quiz
+    async def _game(self, request, route):
+        g = self.game
+        method = request.method
+        q = request.query
+        parts = route.split("/")
+        head = parts[0]
+
+        async def body():
+            if not request.body_exists:
+                return {}
+            data = await request.json()
+            return data if isinstance(data, dict) else {}
+
+        def jpeg(data):
+            if not data:
+                return web.Response(status=404, text="no picture", headers=_nocache())
+            return web.Response(body=data, content_type="image/jpeg", headers=_nocache())
+
+        if head == "meta":
+            return web.json_response(await asyncio.to_thread(g.meta))
+        if head == "presets":
+            if method == "GET":
+                return web.json_response({"presets": g.presets()})
+            if method == "POST":
+                return web.json_response(g.save_preset(await body()))
+            if method == "DELETE" and len(parts) == 2:
+                g.delete_preset(parts[1])
+                return web.json_response({"deleted": parts[1]})
+        if head == "pool-info" and method == "POST":
+            return web.json_response(await asyncio.to_thread(g.pool_info, await body()))
+        if head == "players":
+            if method == "GET":
+                return web.json_response({"players": g.players()})
+            if method == "POST" and len(parts) == 1:
+                return web.json_response(g.add_player((await body()).get("name")))
+            if method == "POST" and len(parts) == 2:
+                g.rename_player(int(parts[1]), (await body()).get("name"))
+                return web.json_response({"players": g.players()})
+            if method == "DELETE" and len(parts) == 2:
+                g.delete_player(int(parts[1]))
+                return web.json_response({"players": g.players()})
+        if head == "performers":
+            return web.json_response({"performers": g.search_performers(q.get("q", ""))})
+        if head == "tags":
+            return web.json_response({"tags": await self.stash.find_tags(q.get("q", ""))})
+        if head == "start" and method == "POST":
+            return web.json_response(await g.start(await body()))
+        if head == "s" and len(parts) == 3:
+            sid, action = parts[1], parts[2]
+            if action == "next":
+                rnd = await g.next_round(sid)
+                sess = g.sessions.get(sid)
+                return web.json_response({"round": rnd, "state": sess.state() if sess else None,
+                                          "summary": sess.summary if sess else None})
+            if action == "answer" and method == "POST":
+                return web.json_response(await g.answer(sid, await body()))
+            if action == "hint" and method == "POST":
+                return web.json_response(await g.hint(sid))
+            if action == "end" and method == "POST":
+                summary = await g.end(sid)
+                return web.json_response({"summary": summary, "state": g.sessions[sid].state()})
+            if action == "names":
+                return web.json_response({"names": g.names(sid, q.get("q", ""))})
+            if action == "clip":
+                data = await g.clip(sid)
+                if not data:
+                    return web.Response(status=404, text="no clip", headers=_nocache())
+                return web.Response(body=data, content_type="video/mp4", headers=_nocache())
+        if head == "img" and len(parts) == 2:
+            return jpeg(await g.image(parts[1], int(q.get("zoom", "0") or 0)))
+        if head == "reveal" and len(parts) == 2:
+            return jpeg(await g.reveal(parts[1]))
+        if head == "fav" and len(parts) == 2 and method == "POST":
+            return web.json_response(await g.favorite(parts[1]))
+        if head == "stats" and len(parts) == 2:
+            return web.json_response(await asyncio.to_thread(g.stats, int(parts[1])))
+        if head == "leaderboard" and len(parts) == 2:
+            return web.json_response(await asyncio.to_thread(g.leaderboard, parts[1]))
+        if head == "stickers":
+            if method == "GET":
+                return web.json_response({"stickers": g.stickers()})
+            if method == "POST":
+                which = q.get("set", "both")
+                saved = []
+                reader = await request.multipart()
+                while True:
+                    part = await reader.next()
+                    if part is None:
+                        break
+                    if not part.filename:
+                        continue
+                    # part.read() honours client_max_size, which is 0 here (unlimited for the
+                    # proxy) and newer aiohttp treats 0 literally: read chunks, cap at 4 MB.
+                    data = bytearray()
+                    while True:
+                        chunk = await part.read_chunk()
+                        if not chunk:
+                            break
+                        data.extend(chunk)
+                        if len(data) > 4 * 1024 * 1024:
+                            return web.json_response({"error": "sticker too big (max 4 MB)"}, status=413)
+                    saved.append(await g.add_sticker(which, part.filename, bytes(data)))
+                return web.json_response({"saved": saved, "stickers": g.stickers()})
+            if method == "DELETE" and len(parts) == 3:
+                g.delete_sticker(parts[1], parts[2])
+                return web.json_response({"stickers": g.stickers()})
+        if head == "sticker" and len(parts) == 3:
+            path = g.sticker_path(parts[1], parts[2])
+            if not os.path.exists(path):
+                return web.Response(status=404)
+            return web.FileResponse(path, headers={"Cache-Control": "private, max-age=3600"})
+        st = g.story
+        if head == "stories" and st is not None:
+            if method == "GET" and len(parts) == 1:
+                return web.json_response({"stories": await asyncio.to_thread(st.list)})
+            if method == "GET" and len(parts) == 2:
+                return web.json_response(st.get(int(parts[1])))
+            if method == "POST" and len(parts) == 1:
+                return web.json_response(st.save(await body()))
+            if method == "POST" and parts[1] == "import":
+                return web.json_response(await st.import_folders())
+            if method == "POST" and parts[1] == "generate":
+                b = await body()
+                return web.json_response(await st.generate(
+                    b.get("performer_id"), int(b.get("up") or 5), int(b.get("down") or 3),
+                    b.get("clothed_tag_id") or None))
+            if method == "DELETE" and len(parts) == 2:
+                st.delete(int(parts[1]))
+                return web.json_response({"deleted": int(parts[1])})
+        if head == "story-media" and st is not None:
+            return web.json_response(await self.stash.performer_media(
+                int(q.get("performer_id", "0")), q.get("kind", "image"), int(q.get("page", "1"))))
+        if head == "story-img" and len(parts) == 2 and st is not None:
+            return jpeg(await st.image(parts[1]))
+        return web.json_response({"error": "unknown endpoint"}, status=404)
+
+
+def _job_public(job):
+    if not job:
+        return None
+    return {k: v for k, v in job.items() if k not in ("cancel",)}
 
 
 def _nocache():

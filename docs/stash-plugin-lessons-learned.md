@@ -21,6 +21,8 @@ Notes from building the plugins in this repo against **Stash v0.32**. Where a no
   - Pattern: the task starts `metadataScan` and ends. The follow-up work is a second `runPluginTask` queued after the scan.
 - **For interactive UI calls use `runPluginOperation`** (a synchronous GraphQL mutation that returns the output). It does not go through the job queue.
 - **Each task or operation starts a new process.** Never load heavy things like ML models per call, since that costs seconds. Heavy or long-running work goes into a separate service. Beta Safe's helper is the example.
+- **Stopping a raw-interface task in Stash kills its process without a signal** (no SIGTERM handler runs, verified in v0.32). Work a task delegated to a service must therefore be cancelled by the service: the task pings every 2 s, and the service stops the work when the pings stop for ~15 s (Beta Safe batches).
+- **Stash merges identical files into one item with several files** (same checksum). Code that goes by file path, e.g. folder-based imports, has to look at every entry of `visual_files` / `files`, not only the first.
 
 ## UI plugins (`window.PluginApi`, React 18)
 
@@ -87,8 +89,12 @@ Notes from building the plugins in this repo against **Stash v0.32**. Where a no
   - `installPackages(type: Plugin, packages:[{id, sourceURL}])` installs from a locally served `index.yml`. Serve it with `python3 -m http.server`.
 - **UI tests:**
   - Run headless Edge with `--remote-debugging-port` and drive it over CDP with `websocket-client` from a scratchpad venv.
+  - Without Python or Node on Windows, a small PowerShell script with `System.Net.WebSockets.ClientWebSocket` works as the CDP driver (steps as JSON: go, js, shot). Windows PowerShell 5.1 reads such JSON files as ANSI, so keep them ASCII (`←` instead of `←`).
+  - Playwright's Chromium in WSL needs `libatomic1` (sudo). Windows Edge over CDP avoids that.
   - Set the cookies with `Network.setCookie`, collect `Runtime.exceptionThrown`, and take screenshots.
   - Kill Edge with `taskkill /T` (plain `terminate()` leaves child processes behind).
+  - JS syntax check without Node: `esprima` (pip) in the WSL venv parses the UI files.
+- **aiohttp:** `web.Application(client_max_size=0)` (unlimited, for a proxy) is taken literally by `BodyPartReader.read()` in newer versions ("Maximum request body size 0 exceeded"). Read uploads with `read_chunk()` and enforce your own limit.
 - **Test images:** the public-domain astronaut photo from scikit-image (`v0.22.0/skimage/data/astronaut.png`) has a clear face. Use a "blur FACE_FEMALE" preset to check censoring without explicit material.
 - **Clean up afterwards:** units, `/var/lib/<name>`, the test folder.
   - `pkill -f "<pattern>"` inside `wsl.exe -- bash -c '…'` also matches that bash (its command line contains the pattern) and kills it, so later commands in the same string never run. Stop the process in its own call, or use `pkill -f "^./stash"`.

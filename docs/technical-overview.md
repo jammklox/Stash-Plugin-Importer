@@ -123,8 +123,14 @@ Browser ─► helper :9998 (server.py dispatch)
 - **`_poll_loop`:**
   - Runs every `poll_minutes`. It calls `sync_changed()`, which uses GraphQL `find*` with `updated_at > watermark` (stored as `meta.wm_<group>`).
   - The results go through `db.bulk_seen`: new or changed items become `pending`.
+  - The same loop calls `index.sync()` (`quiz_index.py`) for Body Quiz, see below.
+- **Backlog and batches:**
+  - `status='backlog'` means "known, not detected with the current model". *Add all media to the backlog* (`detect_all`) lists everything; *Re-detect everything* sets every row back to `backlog` with `model='-'` and keeps the old `dets` until new ones exist.
+  - Batch jobs (`detect_batch`, `detect_candidates`, `prerender`) move up to `limit` backlog rows to `pending` with `priority=2` and a `batch` id; game candidates go first.
+  - `task.py` pings `POST jobs/<mode>/ping` every 2 s. `engine._stopped()` cancels a task-started batch when no ping came for `HEARTBEAT` (15 s) and moves its pending rows back to `backlog`. This is needed because **Stash kills raw task processes without a signal** when you stop the job (verified), so `task.py` can't say goodbye itself. *Stop detection / pre-render* (`stop`) does the same at once.
+  - The progress reported to Stash is `done / limit` of the batch.
 - **`_detect_loop`:**
-  - Takes pending rows, newest first, with `workers` items in flight at a time.
+  - Takes pending rows, newest first (`priority` first), with `workers` items in flight at a time. In the pause window only `priority >= 2` rows (task batches) run.
   - `detect_item()` fetches the source and hashes it (`source_sha`). Detection is skipped if the sha and the model are unchanged.
   - Otherwise `worker.detect` runs in the `ProcessPoolExecutor` (nice 19), and the result is stored in `media.dets` as normalised boxes with score ≥ 0.2.
   - When Stash can't be reached, items stay pending. Real errors set `status='error'`, and errors are retried on every helper start.
@@ -146,10 +152,13 @@ Browser ─► helper :9998 (server.py dispatch)
 
 ```
 venv/            (+ .req-sha: run.sh re-installs requirements when requirements.txt changes)
-models/320n.onnx (from the PyPI wheel; 640m only by hand)
-beta-safe.db     media(kind,id,status,priority,stash_updated,source_sha,model,width,height,dets,...),
+models/320n.onnx (from the PyPI wheel; 640m.onnx by hand – default model, falls back to 320n if missing)
+beta-safe.db     media(kind,id,status,priority,batch,stash_updated,source_sha,model,width,height,dets,...),
                  presets(id,data,hash), settings(key,value JSON), meta(watermarks)
+                 Body Quiz: img_index, img_perf, img_tag, performers, candidates,
+                 players, game_presets, games, answers, mastery, achievements, stories, story_steps
 cache/
+stickers/{right,wrong,both}/   Body Quiz stickers (≤256 px PNG/WebP/GIF)
 ```
 
 - The bootstrap configuration comes from environment variables set in the systemd unit: `BETA_SAFE_DATA`, `BETA_SAFE_PORT` and `BETA_SAFE_STASH_CONFIG`.
@@ -167,7 +176,8 @@ cache/
 
   `--uninstall` and `--purge` remove it again.
 - `server._watch_update` checks the version in `beta-safe.yml` every 20 s. When it changes, the helper sends itself SIGTERM, and systemd restarts it with the new code. That is how plugin updates take effect.
-- `task.py` (Tasks page) POSTs `/beta-safe-api/jobs/<mode>` with the task's session cookie. It then follows `status.jobs[mode]` and reports the progress to Stash.
+- `task.py` (Tasks page) POSTs `/beta-safe-api/jobs/<mode>` with the task's session cookie. It then follows `status.jobs[mode]` and reports the progress to Stash. Batch modes send `{"limit": batchSize, "task": true}` and ping the job every 2 s (see *Backlog and batches*).
+- `run.sh --prepare` always makes sure 320n exists and then tries the configured model without failing, so a fresh install with the 640m default still starts.
 
 ### UI (`ui/beta-safe.js`)
 
@@ -178,10 +188,23 @@ cache/
   - `bs-on` hides hover videos with CSS.
   - `bs-nohelper` applies a blur safety net when the page doesn't come from the helper (no `/beta-safe-api/status`).
 
+### Body Quiz (`quiz_index.py`, `game.py`, `story.py`, `ui/body-quiz.js`)
+
+- **Index** (`QuizIndex.sync`, every poll): `stash.list_image_index` / `list_performer_index` fill `img_index` (original width/height, rating, performer count), `img_perf`, `img_tag` and `performers` (name, aliases, gender and look fields for distractors), with watermarks `meta.wm_idx_*`. *Rebuild Body Quiz index* re-reads everything.
+- **Candidates** (`build_candidates`, pure function, unit-tested): for every image with dets and performers, decides which part (`presets.PARTS`, grouped NudeNet labels) belongs to which performer. Gendered labels need exactly one tagged performer of that gender, neutral labels exactly one performer (or one per gender if `neutral_multi`). More NudeNet faces of a gender than tagged performers sets `untagged`. Several boxes of one part become one union box when the union is ≤ 2.5× their summed area, otherwise a composite. `part_px = min(box_w·w, box_h·h)` in original pixels, so resolution filters are plain SQL. `detect_item` rebuilds an image's candidates after every detection.
+- **Game flow** (`GameManager`, routes under `/beta-safe-api/game/`):
+  - `start` → `Pool.load` (SQL on `candidates` + filters) → `Session`; `next_round` builds a round per type (`_r_who`, `_r_match`, `_r_find`, `_r_odd`, `_r_same`, `_r_train`, `_r_story`).
+  - The public round contains only opaque tokens `game/img/<tok>`; the answer stays in the session. `answer` scores (`score_points`: base × difficulty + speed + streak), updates streak/shields/lives, Leitner `mastery`, the `answers` log, and unlocks `reveal/<tok>` for that round.
+  - `end` / last round → `_finish_record`: XP, level, personal best, rank, achievements. Practice presets write nothing.
+  - Pictures are rendered in the process pool (`worker.render_game` → `render.render_part` / `render_spotlight`, shapes in `GAME_SHAPES`); spotlight always hides faces. Zoom level is decided server-side from the round's elapsed time.
+- **Stories** (`StoryManager`): `stories` + `story_steps(level, kind image|scene|preview, media_id, start, end)`. `move` steps the level per answer and sets `win`/`lose` at the ends; `_show` picks random media for the level (falling back towards 0 when a level, or a finale, is empty). Story scenes are streamed after the UI adds their id to the `beta_safe_reveal` cookie. Folder import uses `stash.media_under_path("/stories/")` and every file path of an item (Stash merges identical files into one item).
+- **UI:** route `/body-quiz` with tabs Play / Presets / Stats / Leaderboard / Strip stories / Stickers & effects. Same `h()` helper as `beta-safe.js`; effects are a canvas particle engine (`FX`) plus WebAudio sounds (`Sound`), no libraries.
+
 ### Debugging
 
 | Symptom | Look at |
 |---|---|
+| Body Quiz: "not enough pictures" | Play page pool info; `select part, count(*) from candidates group by part`; are performers tagged and gendered? Detected with 640m? Run *Rebuild Body Quiz index* |
 | port 9998 unreachable | `systemctl status beta-safe`, `journalctl -u beta-safe -n 100` |
 | everything pixelated / placeholders | model problem (status card), Stash API key missing (*no API key* warning), detection queue busy |
 | item looks wrong | `sqlite3 /var/lib/beta-safe/beta-safe.db "select * from media where kind='image' and id=123"`, then try presets with the preview box on the Beta Safe page |
@@ -194,8 +217,9 @@ Running the helper by hand: `BETA_SAFE_DATA=/var/lib/beta-safe BETA_SAFE_STASH_C
 
 - per-image full-resolution variants with a variant picker and "pin" in the image viewer
 - multi-select "Censor selected" with a preset or ad-hoc settings
-- sticker overlays
-- tiled or full-resolution re-detect, and running 640m on the first full-size open
+- sticker overlays (censoring with stickers; Body Quiz only uses them as effects)
+- tiled or full-resolution re-detect, and running 640m on the first full-size open (GitHub issue: tiled re-detect of small boxes for game candidates)
 - tag- or performer-based rule overrides
+- Body Quiz: "Quiz this performer" and mastery badge on the performer page, "Quiz with this filter" for saved filters (GitHub issue)
 
 The original specs are in `C:\Users\bruec\Homelabbing\stash\Beta Safe Plugin\`, which is not in this repo.

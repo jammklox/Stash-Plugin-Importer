@@ -38,6 +38,8 @@ class Engine:
         self.jobs = {}            # name -> {"state", "done", "total", "started", "error"}
         self.last_poll = None
         self.model_error = None
+        self.index = None         # QuizIndex (Body Quiz), set by __main__
+        self.rate = (0, 0.0)      # (items detected, seconds) of the last finished batch
 
     # ------------------------------------------------------------ lifecycle
     async def start(self):
@@ -143,6 +145,11 @@ class Engine:
             else:
                 width, height, dets = await self._run(worker.detect, self.model_path, src)
                 self.db.store_detection(kind, mid, sha, self.model_name, width, height, dets)
+                if kind == "image" and self.index is not None:
+                    try:
+                        self.index.rebuild([mid])
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("quiz index for image %s: %s", mid, exc)
             return self.db.media(kind, mid)
 
         return await self._once(("detect", kind, mid), work)
@@ -151,11 +158,15 @@ class Engine:
         while True:
             try:
                 s = self.db.settings()
-                if self._paused(s):
-                    await self._sleep(60)
-                    continue
+                paused = self._paused(s)
                 rows = [r for r in self.db.next_pending(64, self.kinds(s))
                         if (r["kind"], r["id"]) not in self.bg_running]
+                if paused:
+                    # the pause window holds background work, not batches you started yourself
+                    rows = [r for r in rows if r["priority"] >= 2]
+                    if not rows:
+                        await self._sleep(60)
+                        continue
                 if not rows:
                     await self._sleep(30)
                     continue
@@ -215,9 +226,20 @@ class Engine:
                     await self.sync_changed()
                 except Exception as exc:  # noqa: BLE001
                     log.warning("poll failed: %s", exc)
+            await self.sync_index()
             await asyncio.sleep(max(1, int(s["poll_minutes"])) * 60)
 
-    async def sync_changed(self, full=False):
+    async def sync_index(self, full=False):
+        """Body Quiz index (sizes, performers, tags). Cheap after the first run."""
+        if self.index is None:
+            return 0
+        try:
+            return await self.index.sync(full=full)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("quiz index sync failed: %s", exc)
+            return 0
+
+    async def sync_changed(self, full=False, status="pending"):
         s = self.db.settings()
         groups = ["image", "scene"]
         if s["censor_performers"]:
@@ -235,9 +257,9 @@ class Engine:
                 batch.append((kind, mid, updated))
                 newest = max(newest, updated or "")
                 if len(batch) >= 500:
-                    found += self.db.bulk_seen(batch)
+                    found += self.db.bulk_seen(batch, status)
                     batch = []
-            found += self.db.bulk_seen(batch)
+            found += self.db.bulk_seen(batch, status)
             if newest:
                 self.db.set_meta("wm_" + group, newest)
         self.last_poll = time.time()
@@ -313,29 +335,62 @@ class Engine:
         return await self._run(worker.render_censored, data, dets, preset, 0, s["jpeg_quality"])
 
     # ---------------------------------------------------------------- jobs
-    def _job(self, name, total=0):
-        job = {"state": "running", "done": 0, "total": total, "started": time.time(), "error": None}
+    HEARTBEAT = 15.0     # a task-started batch stops when its Stash task has not pinged for this long
+    BATCH_JOBS = ("detect_batch", "detect_candidates", "prerender")
+
+    def _job(self, name, total=0, task=False, limit=0):
+        job = {"state": "running", "done": 0, "total": total, "started": time.time(), "error": None,
+               "task": bool(task), "ping": time.time(), "limit": limit, "cancel": False}
         self.jobs[name] = job
         return job
 
-    async def run_job(self, name):
+    def ping(self, name):
+        job = self.jobs.get(name)
+        if job:
+            job["ping"] = time.time()
+        return job
+
+    def _stopped(self, job):
+        if job["cancel"]:
+            return True
+        if job["task"] and time.time() - job["ping"] > self.HEARTBEAT:
+            log.info("Stash task stopped - cancelling the batch")
+            job["cancel"] = True
+            return True
+        return False
+
+    async def run_job(self, name, body=None):
+        body = body or {}
+        if name == "stop":
+            return self.stop_batches()
         if self.jobs.get(name, {}).get("state") == "running":
+            if body.get("task"):
+                self.ping(name)        # a new task takes over the running job
+                self.jobs[name]["task"] = True
             return {"state": "already running"}
         coro = {
             "detect_new": self._job_detect_new,
             "detect_all": self._job_detect_all,
             "redetect_all": self._job_redetect_all,
+            "detect_batch": self._job_detect_batch,
+            "detect_candidates": self._job_detect_candidates,
             "prerender": self._job_prerender,
             "cleanup": self._job_cleanup,
+            "quiz_index": self._job_quiz_index,
         }.get(name)
         if coro is None:
             raise ValueError("unknown job %s" % name)
-        job = self._job(name)
+        try:
+            limit = max(0, int(float(body.get("limit") or 0)))
+        except (TypeError, ValueError):
+            limit = 0
+        job = self._job(name, task=body.get("task"), limit=limit)
 
         async def runner():
             try:
                 await coro(job)
-                job["state"] = "finished"
+                if job["state"] == "running":
+                    job["state"] = "cancelled" if job["cancel"] else "finished"
             except Exception as exc:  # noqa: BLE001
                 log.exception("job %s", name)
                 job.update(state="failed", error=str(exc))
@@ -344,24 +399,77 @@ class Engine:
         asyncio.get_running_loop().create_task(runner())
         return {"state": "started"}
 
+    def stop_batches(self):
+        stopped = []
+        for name, job in self.jobs.items():
+            if name in self.BATCH_JOBS and job.get("state") == "running":
+                job["cancel"] = True
+                stopped.append(name)
+        n = self.db.cancel_batch(None)
+        return {"state": "stopped", "jobs": stopped, "requeued": n}
+
     async def _job_detect_new(self, job):
         job["done"] = await self.sync_changed()
+        await self.sync_index()
 
     async def _job_detect_all(self, job):
-        job["done"] = await self.sync_changed(full=True)
+        """Make every known item part of the backlog. Detection then runs in batches."""
+        job["done"] = await self.sync_changed(full=True, status="backlog")
         job["done"] += self.db.requeue("status='error'")
+        self.db.set_meta("full_synced", str(time.time()))
         self.wake.set()
 
     async def _job_redetect_all(self, job):
         job["done"] = self.db.reset_all()
-        job["done"] += await self.sync_changed(full=True)
+        job["done"] += await self.sync_changed(full=True, status="backlog")
+        self.db.set_meta("full_synced", str(time.time()))
         self.wake.set()
 
+    async def _job_quiz_index(self, job):
+        job["done"] = await self.sync_index(full=True)
+        if self.index is not None:
+            job["done"] = await asyncio.to_thread(self.index.rebuild_all)
+
+    async def _job_detect_candidates(self, job):
+        await self._job_detect_batch(job, candidates_only=True)
+
+    async def _job_detect_batch(self, job, candidates_only=False):
+        """Queue up to `limit` backlog items (game pictures first) and wait until they are detected."""
+        if not self.db.get_meta("full_synced"):
+            await self.sync_changed(full=True, status="backlog")
+            self.db.set_meta("full_synced", str(time.time()))
+        else:
+            await self.sync_changed()
+        await self.sync_index()
+        kinds = ["image"] if candidates_only else self.kinds()
+        batch = "b%d" % int(time.time() * 1000)
+        job["batch"] = batch
+        job["total"] = self.db.queue_batch(batch, job["limit"], kinds, self.model_name, candidates_only)
+        job["backlog"] = self.db.backlog_count(self.kinds(), self.model_name)
+        self.wake.set()
+        started = time.time()
+        while True:
+            await asyncio.sleep(2)
+            counts = self.db.batch_counts(batch)
+            job["done"] = counts.get("done", 0) + counts.get("error", 0)
+            if job["done"] and time.time() > started:
+                job["rate"] = round(job["done"] / (time.time() - started), 2)
+            if self._stopped(job):
+                self.db.cancel_batch(batch)
+                return
+            if not counts.get("pending"):
+                break
+        self.rate = (job["done"], time.time() - started)
+        job["backlog"] = self.db.backlog_count(self.kinds(), self.model_name)
+
     async def _job_prerender(self, job):
+        """Render up to `limit` not yet cached thumbnails for the active preset."""
         s = self.db.settings()
         preset = self.active_preset(s)
         kinds = self.kinds(s)
-        job["total"] = sum(self.db.counts().get(k, {}).get("done", 0) for k in kinds)
+        total = sum(self.db.counts().get(k, {}).get("done", 0) for k in kinds)
+        job["total"] = min(total, job["limit"]) if job["limit"] else total
+        job["skipped"] = 0
         sem = asyncio.Semaphore(self.workers)
 
         async def one(kind, mid):
@@ -373,6 +481,7 @@ class Engine:
                 job["done"] += 1
                 sem.release()
 
+        started = 0
         for kind in kinds:
             after = 0
             while True:
@@ -380,9 +489,22 @@ class Engine:
                 if not ids:
                     break
                 for mid in ids:
+                    if self._stopped(job) or (job["limit"] and started >= job["limit"]):
+                        break
+                    row = self.db.media(kind, mid)
+                    if row is None or os.path.exists(self._cache_path(kind, mid, "thumb", self._key(preset, row))):
+                        job["skipped"] += 1
+                        continue
                     await sem.acquire()
+                    started += 1
                     asyncio.get_running_loop().create_task(one(kind, mid))
-                after = ids[-1]
+                else:
+                    after = ids[-1]
+                    continue
+                break
+            if self._stopped(job) or (job["limit"] and started >= job["limit"]):
+                break
+        job["total"] = started
         for _ in range(self.workers):
             await sem.acquire()
 

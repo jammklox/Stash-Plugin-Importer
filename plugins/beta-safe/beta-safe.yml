@@ -1,6 +1,6 @@
 name: Beta Safe
-description: Censors image, scene, performer, gallery and group thumbnails and full images with NudeNet (presets, blur/pixelate/bars), switchable with a Beta Safe toggle in the navbar. Originals are never modified. Needs the Beta Safe helper (one-time sudo bash setup.sh), then open Stash on port 9998.
-version: 0.1.0
+description: Censors image, scene, performer, gallery and group thumbnails and full images with NudeNet (presets, blur/pixelate/bars), switchable with a Beta Safe toggle in the navbar. Originals are never modified. Includes Body Quiz, a game that matches body parts to performers. Needs the Beta Safe helper (one-time sudo bash setup.sh), then open Stash on port 9998.
+version: 0.2.0
 url: https://github.com/jammklox/Stash-Plugin-Importer
 
 exec:
@@ -15,6 +15,10 @@ settings:
     displayName: Helper port
     description: Port of the Beta Safe helper (setup.sh --port). 0 uses 9998. Open Stash via this port to get censoring.
     type: NUMBER
+  batchSize:
+    displayName: Batch size
+    description: How many items one 'Detect next batch' / 'Pre-render next batch' task works on. 0 = everything. Stopping the task in Stash stops the batch.
+    type: NUMBER
 
 tasks:
   - name: Detect new media
@@ -22,20 +26,40 @@ tasks:
     defaultArgs:
       mode: detect_new
 
-  - name: Detect all media
-    description: Queue every item that has no detections yet (first full pass). Runs in the background of the helper, low priority.
+  - name: Detect next batch
+    description: Run NudeNet on the next 'Batch size' items of the backlog (never detected, or detected with another model). Pictures Body Quiz can use come first. Stop the task to stop the batch.
+    defaultArgs:
+      mode: detect_batch
+
+  - name: Detect game pictures only
+    description: Like 'Detect next batch', but only images with tagged performers (the ones Body Quiz can use).
+    defaultArgs:
+      mode: detect_candidates
+
+  - name: Pre-render next batch
+    description: Render censored thumbnails for the active preset for the next 'Batch size' items that have none yet (optional - thumbnails are also rendered on first view). Stop the task to stop it.
+    defaultArgs:
+      mode: prerender
+
+  - name: Stop detection / pre-render
+    description: Stop running batches and put their remaining items back into the backlog.
+    defaultArgs:
+      mode: stop
+
+  - name: Add all media to the backlog
+    description: List every image, scene, performer, gallery and group in Stash and put the ones without detections into the backlog. Nothing is detected until you run 'Detect next batch'.
     defaultArgs:
       mode: detect_all
 
   - name: Re-detect everything
-    description: Throw away all stored detections and run NudeNet again on everything (e.g. after switching the model).
+    description: Put everything back into the backlog (e.g. after switching the model). The old boxes stay in use until the new ones exist. Then run 'Detect next batch'.
     defaultArgs:
       mode: redetect_all
 
-  - name: Pre-render active preset
-    description: Render censored thumbnails for the active preset in advance (optional - thumbnails are also rendered on first view).
+  - name: Rebuild Body Quiz index
+    description: Read sizes, performers and tags of all images from Stash again and recompute which body parts belong to whom.
     defaultArgs:
-      mode: prerender
+      mode: quiz_index
 
   - name: Clean up cache
     description: Delete rendered files of deleted or edited presets and trim the cache to its size limit.
@@ -45,5 +69,7 @@ tasks:
 ui:
   javascript:
     - ui/beta-safe.js
+    - ui/body-quiz.js
   css:
     - ui/beta-safe.css
+    - ui/body-quiz.css

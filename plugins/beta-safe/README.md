@@ -37,7 +37,7 @@ Because every picture URL goes through the helper, all of Stash's pages are cove
    The setup script does the following:
    - installs `python3-venv` if it is missing
    - creates `/var/lib/beta-safe`, which holds the venv, the model, the database and the cache
-   - downloads the NudeNet model
+   - downloads the NudeNet 320n model (640m has to be copied by hand, see *Detection*)
    - installs `beta-safe.service`
 
    The service starts and stops together with `stash.service`. Options: `--port`, `--user`, `--stash-service`, `--stash-config` (see the head of `setup.sh`).
@@ -66,11 +66,38 @@ The page has a **preview**: enter an image id and try the unsaved settings on it
 
 ## Detection
 
-- New and changed images, scenes, performers, galleries and groups are picked up automatically every 10 minutes. You can also start this manually: Tasks page → *Detect new media*.
-- *Detect all media* queues everything at once, for the first full pass after installing.
-- Detection runs with the lowest CPU priority on 2 worker processes. A pause window (e.g. 18:00–23:00) can keep the CPU free in the evening.
-- The **320n** model is the default. Measured on an i5-8365U: 30 ms per picture and worker, plus 8 ms to render a censored thumbnail. An i5-4590 should manage 40–50 ms, so a first pass over 50k items with 2 workers takes roughly an hour.
-- **640m** is more accurate but about 10× slower. GitHub only serves it to logged-in users, so download `640m.onnx` from the [NudeNet releases](https://github.com/notAI-tech/NudeNet/releases) yourself and copy it to `/var/lib/beta-safe/models/`. Then select it on the Beta Safe page and run *Re-detect everything*.
+- New and changed images, scenes, performers, galleries and groups are picked up automatically every 10 minutes and detected in the background. You can also start this manually: Tasks page → *Detect new media*.
+- Everything older sits in a **backlog**, which only the batch tasks work on, so you decide when and how much runs:
+
+  | Task (Settings → Tasks → Plugin tasks) | What it does |
+  |---|---|
+  | Add all media to the backlog | lists everything in Stash; items without detections go into the backlog |
+  | Detect next batch | detects the next *Batch size* backlog items, Body Quiz pictures first |
+  | Detect game pictures only | the same, but only images with tagged performers |
+  | Pre-render next batch | renders censored thumbnails for the active preset (optional) |
+  | Stop detection / pre-render | stops running batches; their rest goes back into the backlog |
+  | Re-detect everything | puts everything back into the backlog (after a model switch); old boxes stay in use until replaced |
+  | Rebuild Body Quiz index | re-reads image sizes, performers and tags and recomputes the game candidates |
+
+  *Batch size* is a plugin setting (0 = everything). **Stopping the task in Stash stops the batch**: the helper cancels a batch when its task hasn't checked in for 15 s. The status card on the Beta Safe page shows the backlog and the current rate (items per second).
+- Detection runs with the lowest CPU priority on 2 worker processes (adjustable). A pause window (e.g. 18:00–23:00) keeps the background detection of new media quiet in the evening. Batches you start from the Tasks page run in the pause window too.
+- **640m** is the default model. It is about 10× slower than 320n, roughly 0.3–0.5 s per picture and worker on an i5-4590, but finds small parts (feet, armpits) far more reliably, which Body Quiz needs. GitHub only serves it to logged-in users, so download `640m.onnx` from the [NudeNet releases](https://github.com/notAI-tech/NudeNet/releases) yourself and copy it to `/var/lib/beta-safe/models/`. Until it is there the helper falls back to **320n** (shown as a model warning on the status card). Measure first: *Detect next batch* with e.g. 500 and read the rate.
+- 320n (fast) is still available on the Beta Safe page. Measured on an i5-8365U: 30 ms per picture and worker, plus 8 ms to render a censored thumbnail.
+
+## Body Quiz
+
+A game in the navbar (**Body Quiz**, route `/body-quiz`): body parts cut out of your pictures by NudeNet's boxes, and you name the performer. It works whether Beta Safe is on or off, but needs Stash opened on port 9998 like the rest of the plugin.
+
+- **Which pictures:** an image counts for a part only when it's clear whose part it is. Breasts, pussy, cock and male chest need exactly one tagged performer of that gender; feet, armpits, ass, anus and belly need exactly one tagged performer (or, as an option, one per gender). Pictures where NudeNet sees more faces than tagged performers are skipped. The *Play* page shows how many pictures and performers each preset can use.
+- **Modes:** Who's this? (choices or typed name, with or without autocomplete), Match-up, Find theirs, Training (Leitner flashcards for weak spots), Zoom-out, Odd one out, Same or not?, and the Strip round. Time attack and Sudden death can wrap the quiz modes.
+- **Presets** hold every setting: parts, filters (performers, tags, actors per picture, picture and part resolution, score, rating, no repeats), display (part only or the full picture in spotlight, nine cutout shapes, context, jitter), difficulty (choices, distractors, hints), timers, streak options (on fire, shields, survival ladder, lives, comeback bonus, milestones) and what happens when right or wrong (message, reveal, performer card, clip, sound, effects). *Practice* presets are not recorded.
+- **Players:** local profiles without passwords. Per preset: personal bests and a leaderboard. Global: XP and level, achievements, per-performer mastery (bronze/silver/gold), accuracy per part and the most confused pairs.
+- **Answers are checked by the helper.** Picture URLs are one-time tokens, so the page never reveals who it is. ♥ on a picture adds the Stash tag `Quiz ♥`.
+- **Effects and stickers:** confetti, spray, balloons, fireworks and more when right; rain, cracked glass, shake and more when wrong. Small transparent pictures uploaded on *Stickers & effects* (or dropped into `/var/lib/beta-safe/stickers/{right,wrong,both}/`) fly across the screen.
+- **Strip round:** a story of one performer moves up a ladder of pictures and clips with every right answer (more nude) and down with every wrong one (more clothed). Reaching the top or bottom ends the game, with an optional win/lose finale clip. Stories can be built three ways:
+  - in the story editor (*Strip stories* tab): pick a performer, click their pictures and scenes into levels;
+  - from folders: `…/stories/<story name>/<level>/` with levels `+1`, `+2`, …, `0`, `-1`, …, `win`, `lose`; scan them in Stash, then *Import folder stories*;
+  - generated: *Generate* sorts a performer's pictures by how explicit NudeNet finds them.
 
 ## Notes and limits
 
@@ -87,14 +114,19 @@ plugins/beta-safe/
   task.py                Stash task → helper job (stdlib only)
   setup.sh               one-time root setup (venv, model, systemd unit)
   ui/                    beta-safe.js / beta-safe.css (navbar toggle, settings page, video gate)
+                         body-quiz.js / body-quiz.css (the game, story editor, effects)
   helper/run.sh          systemd entry: syncs requirements, starts the helper
   helper/beta_safe_helper/
     server.py            aiohttp proxy, media interception, REST API (/beta-safe-api/…)
-    engine.py            detection queue, poller, render cache, jobs
+    engine.py            detection queue, poller, render cache, batch jobs
     detector.py          NudeNet v3 on onnxruntime (numpy, no OpenCV)
-    render.py            Pillow effects
+    render.py            Pillow effects, game cutouts
     stash.py             Stash GraphQL / media / login check
-    db.py                SQLite (media + detections, presets, settings)
+    db.py                SQLite (media + detections, presets, settings, game tables)
+    quiz_index.py        image/performer index and game candidates
+    game.py              Body Quiz: presets, rounds, scoring, players, stats
+    story.py             strip round stories
+tests/test_body_quiz.py  (repo root) pytest for the game, no Stash needed
 ```
 
 Run the helper by hand:
